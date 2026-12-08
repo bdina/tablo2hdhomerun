@@ -64,6 +64,12 @@ object HlsBackend extends StreamBackend {
     val lastSeqOut = new java.util.concurrent.atomic.AtomicInteger(initialSeq)
     val hlsConfig = AppContext.config.stream.hls
     val heartbeatSec = hlsConfig.heartbeatSec
+    val pacerConfig = HlsSegmentPacer.Config(
+      enabled = hlsConfig.paceSegments
+    , paceRatio = hlsConfig.paceRatio
+    , tickMs = hlsConfig.paceTickMs
+    , initialBurstSegments = hlsConfig.initialBurstSegments
+    )
     var heartbeatTask: Option[org.apache.pekko.actor.Cancellable] = None
     def fetchPlaylistBody(url: String): WithMaterializer[Future[String]] =
       fetchPlaylist(url, HlsPlaylistFetch.Validators()).flatMap {
@@ -338,6 +344,8 @@ object HlsBackend extends StreamBackend {
     Source.lazySource { () =>
       log.info("[stream:hls] materialized label={} playlistUrl={}", label, playlistUrl)
       val lastArrivalNanos = new java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+      val queuedSegments = new java.util.concurrent.atomic.AtomicInteger(0)
+      val emittedSegments = new java.util.concurrent.atomic.AtomicLong(0L)
       heartbeatTask = Some(
         system.classicSystem.scheduler.scheduleWithFixedDelay(heartbeatSec.seconds, heartbeatSec.seconds) { () =>
           log.debug("[stream:hls] heartbeat label={} lastSeq={} bytes={}", label, lastSeqOut.get(), bytesOut.get())
@@ -348,30 +356,31 @@ object HlsBackend extends StreamBackend {
           log.debug("[stream:hls] resolved media playlist label={} url={}", label, url)
           Source.unfoldAsync(HlsPlaylistPoller.initial(url, initialSeq, liveEdgeCount, initialEmittedKeys))(s => step(s))
             .mapConcat(identity)
-            .buffer(2, OverflowStrategy.backpressure)
+            .map { seg =>
+              val _ = queuedSegments.incrementAndGet()
+              seg
+            }
+            .buffer(4, OverflowStrategy.backpressure)
             .flatMapConcat { seg =>
+              val _ = queuedSegments.decrementAndGet()
+              val segmentOrdinal = emittedSegments.incrementAndGet()
               val segStart = StopWatch.Marker.now
               val segStartNanos = segStart.timestamp
               val gapMs = (segStartNanos - lastArrivalNanos.getAndSet(segStartNanos)) / StopWatch.NanosPerMilli
               val segBytes = new java.util.concurrent.atomic.AtomicLong(0L)
               val expectedLengthOpt = HlsSegmentFetch.safeByteRange(seg.byteRange).map(_._2)
 
-              val countedSource = fetchSegmentSource(seg.url, seg.byteRange)
+              val fetchedSource = fetchSegmentSource(seg.url, seg.byteRange)
                 .map { chunk =>
                   val _ = segBytes.addAndGet(chunk.size)
                   chunk
                 }
                 .via(MpegTsSync.alignPackets)
-                .map { chunk =>
-                  val _ = bytesOut.addAndGet(chunk.size)
-                  chunk
-                }
                 .watchTermination { (_, done) =>
                   done.onComplete {
                     case Success(_) =>
                       val fetchMs = segStart.elapsed
                       val totalSegBytes = segBytes.get()
-                      lastSeqOut.set(seg.sequence + 1)
                       log.info(
                         "[stream:hls] segment completed label={} seq={} duration={}s bytes={} gapMs={} fetchMs={}"
                       , label
@@ -395,14 +404,35 @@ object HlsBackend extends StreamBackend {
                         }
                       }
                       metricsCollector.foreach(_.onSegmentCompleted(gapMs, isShortRead, fetchMs))
-                      onSegmentKeyCompleted(HlsPlaylistPoller.segmentKey(seg))
-                      onSeqAdvanced(seg.sequence + 1)
                     case Failure(ex) =>
                       log.warn("[stream:hls] segment fetch aborted label={} seq={} error={}", label, seg.sequence, ex.getMessage)
                   }(using ec)
                 }
 
-              countedSource
+              fetchedSource
+                .via(
+                  HlsSegmentPacer.paceSegment(
+                    seg.duration
+                  , segmentOrdinal
+                  , () => queuedSegments.get() > 0
+                  , pacerConfig
+                  , () => metricsCollector.foreach(_.onSegmentPaced())
+                  )
+                )
+                .map { chunk =>
+                  val _ = bytesOut.addAndGet(chunk.size)
+                  chunk
+                }
+                .watchTermination { (_, done) =>
+                  done.onComplete {
+                    case Success(_) =>
+                      lastSeqOut.set(seg.sequence + 1)
+                      onSegmentKeyCompleted(HlsPlaylistPoller.segmentKey(seg))
+                      onSeqAdvanced(seg.sequence + 1)
+                    case Failure(_) =>
+                      ()
+                  }(using ec)
+                }
             }
         }
       ).watchTermination { (_, done) =>
