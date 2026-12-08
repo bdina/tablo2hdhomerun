@@ -444,7 +444,7 @@ class MpegTsSyncSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with
 
       val keyframe = buildKeyframePacket(videoPid, isH264 = false)
 
-      val postKeyframeArr = buildMediaPacket(videoPid).toArray
+      val postKeyframeArr = buildMediaPacket(videoPid, cc = 1).toArray
       postKeyframeArr(4) = 0x22.toByte
       val postKeyframe = ByteString(postKeyframeArr)
 
@@ -478,7 +478,7 @@ class MpegTsSyncSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with
 
       val keyframe = buildKeyframePacket(videoPid, isH264 = false)
 
-      val postKeyframeArr = buildMediaPacket(videoPid).toArray
+      val postKeyframeArr = buildMediaPacket(videoPid, cc = 1).toArray
       postKeyframeArr(4) = 0x33.toByte
       val postKeyframe = ByteString(postKeyframeArr)
       val hubSource = Source(List(midGop1, midGop2, keyframe, postKeyframe))
@@ -3222,6 +3222,196 @@ class MpegTsSyncSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with
       val _ = transitions.size() shouldBe 2
       val _ = transitions.get(0) shouldBe true
       transitions.get(1) shouldBe false
+    }
+
+    "primeClientSource should cold-tune prime ADTS audio before video keyframe when audio arrives 2000 packets later (ABC 9.1 simulation)" in {
+      val videoPid = 0x0101
+      val audioPid = 0x0102
+      val pat = buildPatPacket(0x0100)
+      val pmt = buildFullPmtPacketWithAudio(
+        pmtPid = 0x0100
+      , pcrPid = videoPid
+      , videoPid = videoPid
+      , videoStreamType = 0x02
+      , audioPid = audioPid
+      , audioStreamType = 0x0F
+      )
+      val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](MpegTsSync.CachedHeaders())
+      val primedCount = new java.util.concurrent.atomic.AtomicInteger(0)
+
+      val keyDts = 900000L // 10.000s
+      val keyPts = 902970L // 10.033s
+      val firstAudioPts = 904770L // 10.053s
+
+      val videoPackets = (0 until 2000).map { i =>
+        buildVideoPesPacket(
+          pid = videoPid
+        , pts = if (i == 0) keyPts else keyPts + ((i / 100).toLong * 3003L)
+        , dtsOpt = if (i == 0) Some(keyDts) else None
+        , pusi = i == 0 || (i % 100 == 0)
+        , cc = i & 0x0F
+        , isKeyframe = i == 0
+        , sliceRow = Some(1)
+        )
+      }
+      val firstAudio = buildAdtsAudioPesPacket(audioPid, pts = firstAudioPts, cc = 0)
+
+      val rawChunks = Vector(pat ++ pmt) ++ videoPackets.grouped(250).map(_.foldLeft(ByteString.empty)(_ ++ _)) ++ Vector(firstAudio)
+      val sanitizedSource = Source(rawChunks).via(
+        MpegTsSync.cacheFlow(
+          cachedHeadersRef
+        , freezeThreshold = Duration.Zero
+        , audioLossTimeout = Duration.Zero
+        )
+      )
+
+      val clientBytes = MpegTsSync.primeClientSource(
+        sanitizedSource
+      , cachedHeadersRef
+      , primeAudioBeforeKeyframe = true
+      , preAudioMaxPackets = 4096
+      , onAudioPrimed = () => { val _ = primedCount.incrementAndGet() }
+      ).runWith(Sink.fold(ByteString.empty)(_ ++ _)).futureValue
+
+      val _ = primedCount.get() shouldBe 1
+      val totalPkts = clientBytes.length / 188
+      val _ = (clientBytes.length % 188) shouldBe 0
+
+      val lastCcByPid = scala.collection.mutable.Map.empty[Int, Int]
+      var firstPatIdx = -1
+      var firstPmtIdx = -1
+      var firstVideoIdx = -1
+      var videoCount = 0
+      val audioPackets = scala.collection.mutable.ArrayBuffer.empty[(Int, Long)]
+
+      var idx = 0
+      while (idx < totalPkts) {
+        val pkt = clientBytes.slice(idx * 188, (idx + 1) * 188).toArray
+        val pid = ((pkt(1) & 0x1F) << 8) | (pkt(2) & 0xFF)
+        val afc = (pkt(3) & 0x30) >> 4
+        val cc = pkt(3) & 0x0F
+        if (pid != MpegTsSync.NullPid) {
+          val isDisc = (afc == 2 || afc == 3) && (pkt(4) & 0xFF) >= 1 && (pkt(5) & 0x80) != 0
+          if (isDisc) {
+            val _ = lastCcByPid.remove(pid)
+          } else if (afc == 1 || afc == 3) {
+            lastCcByPid.get(pid).foreach { prev =>
+              val _ = cc shouldBe ((prev + 1) & 0x0F)
+            }
+            val _ = lastCcByPid.put(pid, cc)
+          }
+        }
+        if (pid == 0 && firstPatIdx < 0) firstPatIdx = idx
+        if (pid == 0x0100 && firstPmtIdx < 0) firstPmtIdx = idx
+        if (pid == videoPid) {
+          if (firstVideoIdx < 0) firstVideoIdx = idx
+          videoCount += 1
+        }
+        if (pid == audioPid) {
+          val pesOff = FreezeFramePacer.findPesHeaderOffset(pkt, 0)
+          val pts = if (pesOff >= 0) FreezeFramePacer.readPesPts(pkt, pesOff, 188) else -1L
+          audioPackets += ((idx, pts))
+        }
+        idx += 1
+      }
+
+      val _ = firstPatIdx should be >= 0
+      val _ = firstPmtIdx should be > firstPatIdx
+      val _ = firstVideoIdx should be > firstPmtIdx
+      val _ = videoCount shouldBe 2000
+      val _ = audioPackets.size shouldBe 2
+      val (primerIdx, primerPts) = audioPackets(0)
+      val (liveAudioIdx, liveAudioPts) = audioPackets(1)
+      val _ = primerIdx should be < firstVideoIdx
+      val _ = primerIdx should be > firstPmtIdx
+      val _ = primerPts should be < keyDts
+      val _ = liveAudioIdx should be > firstVideoIdx
+      liveAudioPts shouldBe firstAudioPts
+    }
+
+    "primeClientSource should immediately prime audio from warm CachedHeaders.audioFormats without waiting" in {
+      val videoPid = 256
+      val audioPid = 257
+      val pat = buildPatPacket(0x0100)
+      val pmt = buildFullPmtPacketWithAudio(
+        pmtPid = 0x0100
+      , pcrPid = videoPid
+      , videoPid = videoPid
+      , videoStreamType = 0x02
+      , audioPid = audioPid
+      , audioStreamType = 0x0F
+      )
+      val adtsHeader = ByteString(0xFF.toByte, 0xF1.toByte, 0x4C.toByte, 0x80.toByte, 0x01.toByte, 0xA1.toByte, 0x00.toByte)
+      val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](
+        MpegTsSync.CachedHeaders(
+          pat = Some(pat)
+        , pmt = Some(pmt)
+        , pcrPid = Some(videoPid)
+        , videoPid = Some(videoPid)
+        , videoStreamType = Some(0x02)
+        , audioPids = Seq(audioPid)
+        , audioStreamTypes = Map(audioPid -> 0x0F)
+        , audioFormats = Map(audioPid -> FreezeFramePacer.AdtsFormat(adtsHeader))
+        )
+      )
+      val primedCount = new java.util.concurrent.atomic.AtomicInteger(0)
+
+      val keyDts = 900000L
+      val keyPts = 902970L
+      val videoKey = buildVideoPesPacket(videoPid, pts = keyPts, dtsOpt = Some(keyDts), isKeyframe = true)
+      val followVideo = buildVideoPesPacket(videoPid, pts = keyPts + 3003L, cc = 1, sliceRow = Some(1))
+
+      // Stream contains NO audio packets at all; warm-cache priming must still emit primer immediately
+      val out = MpegTsSync.primeClientSource(
+        Source(List(videoKey, followVideo))
+      , cachedHeadersRef
+      , primeAudioBeforeKeyframe = true
+      , preAudioMaxPackets = 4096
+      , onAudioPrimed = () => { val _ = primedCount.incrementAndGet() }
+      ).runWith(Sink.fold(ByteString.empty)(_ ++ _)).futureValue
+
+      val _ = primedCount.get() shouldBe 1
+      val syncPrefixLen = cachedHeadersRef.get().syncPrefix.length
+      val primerPkt = out.slice(syncPrefixLen, syncPrefixLen + 188).toArray
+      val primerPid = ((primerPkt(1) & 0x1F) << 8) | (primerPkt(2) & 0xFF)
+      val _ = primerPid shouldBe audioPid
+      val pesOff = FreezeFramePacer.findPesHeaderOffset(primerPkt, 0)
+      val _ = pesOff should be >= 0
+      val primerPts = FreezeFramePacer.readPesPts(primerPkt, pesOff, 188)
+      val _ = primerPts shouldBe (keyDts - (2L * 1920L))
+      val firstVideoPkt = out.slice(syncPrefixLen + 188, syncPrefixLen + 376).toArray
+      (((firstVideoPkt(1) & 0x1F) << 8) | (firstVideoPkt(2) & 0xFF)) shouldBe videoPid
+    }
+
+    "alignToIFrame should fail open when preAudioMaxPackets cap is reached without audio" in {
+      val videoPid = 256
+      val audioPid = 257
+      val key = buildVideoPesPacket(videoPid, pts = 902970L, dtsOpt = Some(900000L), cc = 0, isKeyframe = true)
+      val p1 = buildVideoPesPacket(videoPid, pts = 905973L, cc = 1, sliceRow = Some(1))
+      val p2 = buildVideoPesPacket(videoPid, pts = 908976L, cc = 2, sliceRow = Some(1))
+      val primedCount = new java.util.concurrent.atomic.AtomicInteger(0)
+
+      val probe = Source(List(key, p1, p2))
+        .concat(Source.never)
+        .via(
+          MpegTsSync.alignToIFrame(
+            videoPid = Some(videoPid)
+          , videoStreamType = Some(0x02)
+          , audioPids = Seq(audioPid)
+          , audioStreamTypes = Map(audioPid -> 0x0F)
+          , primeAudioBeforeKeyframe = true
+          , preAudioMaxPackets = 3
+          , onAudioPrimed = () => { val _ = primedCount.incrementAndGet() }
+          )
+        )
+        .runWith(org.apache.pekko.stream.testkit.scaladsl.TestSink[ByteString]())
+
+      val _ = probe.request(1)
+      val emitted = probe.expectNext(1.second)
+      val _ = probe.cancel()
+
+      val _ = primedCount.get() shouldBe 0
+      emitted shouldBe (key ++ p1 ++ p2)
     }
 
     "cacheFlow should inject 22-byte 0xB3+0xB5 sequence header before bare 0xB8 GOP packets once locked with monotonic CC" in {
