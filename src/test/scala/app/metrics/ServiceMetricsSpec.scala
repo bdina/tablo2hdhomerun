@@ -25,6 +25,12 @@ class ServiceMetricsSpec extends AnyFlatSpec with Matchers with ScalatestRouteTe
     metrics.recordColdRetune()
     metrics.recordAudioLossRetune()
     metrics.recordStreamFreeze()
+    metrics.recordAudioPrimed()
+    metrics.recordSeqHeaderInjected()
+    metrics.recordGopReplayAttach(1024L)
+    metrics.recordGopReplayAttach(2048L)
+    metrics.recordGopReplayAttach(-1L)
+    metrics.recordHlsSegmentPaced()
     metrics.recordHlsSegmentCompleted(isShortRead = true, fetchMs = 45L)
     metrics.recordHlsSegmentCompleted(isShortRead = false, fetchMs = 95L)
     metrics.recordHlsSegmentCompleted(isShortRead = false, fetchMs = -1L)
@@ -50,9 +56,13 @@ class ServiceMetricsSpec extends AnyFlatSpec with Matchers with ScalatestRouteTe
     val _ = beforeReset("retunes.cold").longValue() shouldBe 1L
     val _ = beforeReset("retunes.audio_loss").longValue() shouldBe 1L
     val _ = beforeReset("stream.freezes").longValue() shouldBe 1L
+    val _ = beforeReset("stream.audio_primed").longValue() shouldBe 1L
+    val _ = beforeReset("stream.seq_headers_injected").longValue() shouldBe 1L
+    val _ = beforeReset("stream.gop_replay.attaches").longValue() shouldBe 3L
     val _ = beforeReset("hls.segs.completed").longValue() shouldBe 3L
     val _ = beforeReset("hls.segs.short_reads").longValue() shouldBe 1L
     val _ = beforeReset("hls.segs.retries").longValue() shouldBe 1L
+    val _ = beforeReset("hls.segs.paced").longValue() shouldBe 1L
     val _ = beforeReset("hls.stall_polls").longValue() shouldBe 1L
     val _ = beforeReset("hls.probes.closed").longValue() shouldBe 1L
     val _ = beforeReset("auth.refreshes").longValue() shouldBe 1L
@@ -63,15 +73,23 @@ class ServiceMetricsSpec extends AnyFlatSpec with Matchers with ScalatestRouteTe
     val _ = beforeReset("hls.poll.ms.avg").doubleValue() shouldBe 18.0
     val _ = beforeReset("keepalive.probe.ms.min").longValue() shouldBe 18L
     val _ = beforeReset("keepalive.probe.ms.max").longValue() shouldBe 30L
+    val _ = beforeReset("stream.gop_replay.bytes.min").longValue() shouldBe 1024L
+    val _ = beforeReset("stream.gop_replay.bytes.max").longValue() shouldBe 2048L
+    val _ = beforeReset("stream.gop_replay.bytes.avg").doubleValue() shouldBe 1536.0
 
     val afterReset = metrics.registry.stats(reset = false)
     // Fixed counters persist across reset
     val _ = afterReset("sessions.opened").longValue() shouldBe 1L
+    val _ = afterReset("stream.audio_primed").longValue() shouldBe 1L
+    val _ = afterReset("stream.seq_headers_injected").longValue() shouldBe 1L
+    val _ = afterReset("stream.gop_replay.attaches").longValue() shouldBe 3L
     val _ = afterReset("hls.segs.completed").longValue() shouldBe 3L
+    val _ = afterReset("hls.segs.paced").longValue() shouldBe 1L
     // Resettable distributions clear cleanly
     val _ = metrics.tuneLockMs.isEmpty shouldBe true
     val _ = metrics.hlsSegFetchMs.isEmpty shouldBe true
     val _ = metrics.hlsPollMs.isEmpty shouldBe true
+    val _ = metrics.streamGopReplayBytes.isEmpty shouldBe true
     metrics.keepaliveProbeMs.isEmpty shouldBe true
   }
 
@@ -174,6 +192,10 @@ class ServiceMetricsSpec extends AnyFlatSpec with Matchers with ScalatestRouteTe
   "ServiceMetrics.route" should "serve JSON metrics with no-store/CORS when enabled and 404 when disabled" in {
     val metrics = new ServiceMetrics()
     metrics.recordSessionOpened()
+    metrics.recordAudioPrimed()
+    metrics.recordSeqHeaderInjected()
+    metrics.recordGopReplayAttach(4096L)
+    metrics.recordHlsSegmentPaced()
     metrics.recordTuneLockMs(1500L)
 
     val enabledRoute = ServiceMetrics.route(enabled = true, metrics)
@@ -181,9 +203,16 @@ class ServiceMetricsSpec extends AnyFlatSpec with Matchers with ScalatestRouteTe
       val _ = status shouldBe StatusCodes.OK
       val _ = contentType shouldBe ContentTypes.`application/json`
       val _ = header("Cache-Control").map(_.value) shouldBe Some("no-store")
+      val _ = header("X-Content-Type-Options").map(_.value) shouldBe Some("nosniff")
       val _ = header("Access-Control-Allow-Origin").map(_.value) shouldBe Some("*")
       val obj = responseAs[String].parseJson.asJsObject.fields
       val _ = obj("sessions.opened") shouldBe JsNumber(1)
+      val _ = obj("stream.audio_primed") shouldBe JsNumber(1)
+      val _ = obj("stream.seq_headers_injected") shouldBe JsNumber(1)
+      val _ = obj("stream.gop_replay.attaches") shouldBe JsNumber(1)
+      val _ = obj("hls.segs.paced") shouldBe JsNumber(1)
+      val _ = obj("stream.gop_replay.bytes.min") shouldBe JsNumber(4096)
+      val _ = obj("stream.gop_replay.bytes.max") shouldBe JsNumber(4096)
       val _ = obj("tune.lock.ms.0.5") shouldBe JsNumber(1500.0)
       // Reading /metrics.json must not reset interval histograms
       metrics.tuneLockMs.isEmpty shouldBe false

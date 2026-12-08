@@ -79,6 +79,9 @@ object StreamMetrics {
       serviceMetrics.foreach(_.recordHlsSegmentRetry())
     }
 
+    def onSegmentPaced(): Unit =
+      serviceMetrics.foreach(_.recordHlsSegmentPaced())
+
     def onStallPoll(): Unit = {
       windowLock.synchronized {
         val _ = stallPollsCounter.increment()

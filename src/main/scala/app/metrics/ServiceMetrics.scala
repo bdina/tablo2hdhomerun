@@ -40,18 +40,23 @@ final class ServiceMetrics {
   val retunesCold: Counter = Counter("retunes.cold")
   val retunesAudioLoss: Counter = Counter("retunes.audio_loss")
   val streamFreezes: Counter = Counter("stream.freezes")
+  val streamAudioPrimed: Counter = Counter("stream.audio_primed")
+  val streamSeqHeadersInjected: Counter = Counter("stream.seq_headers_injected")
+  val streamGopReplayAttaches: Counter = Counter("stream.gop_replay.attaches")
   val hlsSegsCompleted: Counter = Counter("hls.segs.completed")
   val hlsSegsShortReads: Counter = Counter("hls.segs.short_reads")
   val hlsSegsRetries: Counter = Counter("hls.segs.retries")
+  val hlsSegsPaced: Counter = Counter("hls.segs.paced")
   val hlsStallPolls: Counter = Counter("hls.stall_polls")
   val hlsProbesClosed: Counter = Counter("hls.probes.closed")
   val authRefreshes: Counter = Counter("auth.refreshes")
 
-  // Resettable interval latency distributions (right-sized: 2 histograms + 2 O(1) aggregates)
+  // Resettable interval latency distributions (right-sized: 2 histograms + 3 O(1) aggregates)
   val tuneLockMs: Histogram = Histogram("tune.lock.ms", max_snapshots = MaxLatencySnapshots)
   val hlsSegFetchMs: Histogram = Histogram("hls.seg.fetch.ms", max_snapshots = MaxLatencySnapshots)
   val hlsPollMs: AggregateCounter = AggregateCounter("hls.poll.ms")
   val keepaliveProbeMs: AggregateCounter = AggregateCounter("keepalive.probe.ms")
+  val streamGopReplayBytes: AggregateCounter = AggregateCounter("stream.gop_replay.bytes")
 
   private val fixedCounters: List[Counter] = List(
     sessionsOpened
@@ -63,9 +68,13 @@ final class ServiceMetrics {
   , retunesCold
   , retunesAudioLoss
   , streamFreezes
+  , streamAudioPrimed
+  , streamSeqHeadersInjected
+  , streamGopReplayAttaches
   , hlsSegsCompleted
   , hlsSegsShortReads
   , hlsSegsRetries
+  , hlsSegsPaced
   , hlsStallPolls
   , hlsProbesClosed
   , authRefreshes
@@ -75,7 +84,7 @@ final class ServiceMetrics {
     val _ = registry.registerFixedCounter(c)
   }
 
-  val _ = (registry ++= List(tuneLockMs, hlsSegFetchMs, hlsPollMs, keepaliveProbeMs))
+  val _ = (registry ++= List(tuneLockMs, hlsSegFetchMs, hlsPollMs, keepaliveProbeMs, streamGopReplayBytes))
 
   private def markActivity(): Unit = {
     val _ = activityEpoch.incrementAndGet()
@@ -132,6 +141,29 @@ final class ServiceMetrics {
 
   def recordStreamFreeze(): Unit = {
     val _ = streamFreezes.increment()
+    markActivity()
+  }
+
+  def recordAudioPrimed(): Unit = {
+    val _ = streamAudioPrimed.increment()
+    markActivity()
+  }
+
+  def recordSeqHeaderInjected(): Unit = {
+    val _ = streamSeqHeadersInjected.increment()
+    markActivity()
+  }
+
+  def recordGopReplayAttach(bytes: Long): Unit = {
+    val _ = streamGopReplayAttaches.increment()
+    if (bytes >= 0L) {
+      val _ = streamGopReplayBytes.increment(bytes)
+    }
+    markActivity()
+  }
+
+  def recordHlsSegmentPaced(): Unit = {
+    val _ = hlsSegsPaced.increment()
     markActivity()
   }
 
@@ -291,7 +323,11 @@ object ServiceMetrics {
             complete(HttpResponse(StatusCodes.NotFound, entity = "Metrics endpoint disabled"))
           }
         } else {
-          respondWithHeaders(`Cache-Control`(CacheDirectives.`no-store`) :: corsHeaders) {
+          respondWithHeaders(
+            `Cache-Control`(CacheDirectives.`no-store`) ::
+              RawHeader("X-Content-Type-Options", "nosniff") ::
+              corsHeaders
+          ) {
             complete(HttpEntity(ContentTypes.`application/json`, metrics.formatJson(reset = false)))
           }
         }

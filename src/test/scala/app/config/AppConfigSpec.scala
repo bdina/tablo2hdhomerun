@@ -46,6 +46,15 @@ class AppConfigSpec extends AnyFlatSpec with Matchers {
     val _ = config.stream.hls.pollFailuresMax shouldBe 4
     val _ = config.stream.hls.recoveryLiveEdgeSegments shouldBe 3
     val _ = config.stream.hls.maxStallSec shouldBe 60
+    val _ = config.stream.hls.paceSegments shouldBe true
+    val _ = config.stream.hls.paceRatio shouldBe 0.88
+    val _ = config.stream.hls.paceTickMs shouldBe 25
+    val _ = config.stream.hls.initialBurstSegments shouldBe 2
+    val _ = config.stream.primeAudioBeforeKeyframe shouldBe true
+    val _ = config.stream.preAudioMaxPackets shouldBe 4096
+    val _ = config.stream.gopReplayEnabled shouldBe true
+    val _ = config.stream.gopReplayMaxMb shouldBe 8
+    val _ = config.stream.gopReplayMaxSec shouldBe 4.5
     val _ = config.mediaRoot shouldBe None
     val _ = loaded.tabloAuth.email shouldBe None
     val _ = loaded.tabloAuth.password shouldBe None
@@ -196,5 +205,84 @@ class AppConfigSpec extends AnyFlatSpec with Matchers {
     }
     val _ = DeviceId("12345678").expectedCheckDigit shouldBe Some(4)
     DeviceId("   ").asString shouldBe DeviceId.Default
+  }
+
+  "AppConfig.load" should "parse, clamp, and support kill-switches for pacing, audio priming, and GOP replay config" in {
+    val overridden = AppConfig.load(Map(
+      "STREAM_HLS_PACE_SEGMENTS" -> "true",
+      "STREAM_HLS_PACE_RATIO" -> "0.75",
+      "STREAM_HLS_PACE_TICK_MS" -> "40",
+      "STREAM_HLS_INITIAL_BURST_SEGMENTS" -> "4",
+      "STREAM_PRIME_AUDIO_BEFORE_KEYFRAME" -> "true",
+      "STREAM_PRE_AUDIO_MAX_PACKETS" -> "2048",
+      "STREAM_GOP_REPLAY_ENABLED" -> "true",
+      "STREAM_GOP_REPLAY_MAX_MB" -> "16",
+      "STREAM_GOP_REPLAY_MAX_SEC" -> "6.25"
+    )).config
+    val _ = overridden.stream.hls.paceSegments shouldBe true
+    val _ = overridden.stream.hls.paceRatio shouldBe 0.75
+    val _ = overridden.stream.hls.paceTickMs shouldBe 40
+    val _ = overridden.stream.hls.initialBurstSegments shouldBe 4
+    val _ = overridden.stream.primeAudioBeforeKeyframe shouldBe true
+    val _ = overridden.stream.preAudioMaxPackets shouldBe 2048
+    val _ = overridden.stream.gopReplayEnabled shouldBe true
+    val _ = overridden.stream.gopReplayMaxMb shouldBe 16
+    val _ = overridden.stream.gopReplayMaxSec shouldBe 6.25
+
+    val clampedLow = AppConfig.load(Map(
+      "STREAM_HLS_PACE_RATIO" -> "0.10",
+      "STREAM_HLS_PACE_TICK_MS" -> "1",
+      "STREAM_HLS_INITIAL_BURST_SEGMENTS" -> "-3",
+      "STREAM_PRE_AUDIO_MAX_PACKETS" -> "-10",
+      "STREAM_GOP_REPLAY_MAX_MB" -> "-2",
+      "STREAM_GOP_REPLAY_MAX_SEC" -> "-1.5"
+    )).config
+    val _ = clampedLow.stream.hls.paceRatio shouldBe 0.50
+    val _ = clampedLow.stream.hls.paceTickMs shouldBe 10
+    val _ = clampedLow.stream.hls.initialBurstSegments shouldBe 0
+    val _ = clampedLow.stream.preAudioMaxPackets shouldBe 0
+    val _ = clampedLow.stream.gopReplayMaxMb shouldBe 0
+    val _ = clampedLow.stream.gopReplayMaxSec shouldBe 0.0
+
+    val clampedHigh = AppConfig.load(Map(
+      "STREAM_HLS_PACE_RATIO" -> "1.50",
+      "STREAM_HLS_PACE_TICK_MS" -> "500",
+      "STREAM_HLS_INITIAL_BURST_SEGMENTS" -> "25",
+      "STREAM_PRE_AUDIO_MAX_PACKETS" -> "20000",
+      "STREAM_GOP_REPLAY_MAX_MB" -> "64",
+      "STREAM_GOP_REPLAY_MAX_SEC" -> "25.0"
+    )).config
+    val _ = clampedHigh.stream.hls.paceRatio shouldBe 0.98
+    val _ = clampedHigh.stream.hls.paceTickMs shouldBe 100
+    val _ = clampedHigh.stream.hls.initialBurstSegments shouldBe 10
+    val _ = clampedHigh.stream.preAudioMaxPackets shouldBe 8192
+    val _ = clampedHigh.stream.gopReplayMaxMb shouldBe 32
+    val _ = clampedHigh.stream.gopReplayMaxSec shouldBe 10.0
+
+    Seq("bad", "NaN", "Infinity", "-Infinity").foreach { invalidDouble =>
+      val invalid = AppConfig.load(Map(
+        "STREAM_HLS_PACE_RATIO" -> invalidDouble,
+        "STREAM_GOP_REPLAY_MAX_SEC" -> invalidDouble
+      )).config
+      val _ = invalid.stream.hls.paceRatio shouldBe 0.88
+      val _ = invalid.stream.gopReplayMaxSec shouldBe 4.5
+    }
+
+    val killSwitch = AppConfig.load(Map(
+      "STREAM_HLS_PACE_SEGMENTS" -> "false",
+      "STREAM_HLS_INITIAL_BURST_SEGMENTS" -> "0",
+      "STREAM_PRIME_AUDIO_BEFORE_KEYFRAME" -> "false",
+      "STREAM_PRE_AUDIO_MAX_PACKETS" -> "0",
+      "STREAM_GOP_REPLAY_ENABLED" -> "false",
+      "STREAM_GOP_REPLAY_MAX_MB" -> "0",
+      "STREAM_GOP_REPLAY_MAX_SEC" -> "0.0"
+    )).config
+    val _ = killSwitch.stream.hls.paceSegments shouldBe false
+    val _ = killSwitch.stream.hls.initialBurstSegments shouldBe 0
+    val _ = killSwitch.stream.primeAudioBeforeKeyframe shouldBe false
+    val _ = killSwitch.stream.preAudioMaxPackets shouldBe 0
+    val _ = killSwitch.stream.gopReplayEnabled shouldBe false
+    val _ = killSwitch.stream.gopReplayMaxMb shouldBe 0
+    killSwitch.stream.gopReplayMaxSec shouldBe 0.0
   }
 }

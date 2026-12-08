@@ -68,6 +68,10 @@ final case class HlsStreamConfig(
 , pollFailuresMax: Int
 , recoveryLiveEdgeSegments: Int = 3
 , maxStallSec: Int = 60
+, paceSegments: Boolean = true
+, paceRatio: Double = 0.88
+, paceTickMs: Int = 25
+, initialBurstSegments: Int = 2
 )
 
 final case class StreamConfig(
@@ -77,6 +81,11 @@ final case class StreamConfig(
 , metricsIntervalSec: Int = 30
 , freezeThresholdSec: Int = 10
 , audioLossTimeoutSec: Int = 30
+, primeAudioBeforeKeyframe: Boolean = true
+, preAudioMaxPackets: Int = 4096
+, gopReplayEnabled: Boolean = true
+, gopReplayMaxMb: Int = 8
+, gopReplayMaxSec: Double = 4.5
 )
 
 final case class LoggingConfig(
@@ -100,6 +109,13 @@ final case class Loaded(
 object AppConfig {
   private val DefaultHashKey = "6l8jU5N43cEilqItmT3U2M2PFM3qPziilXqau9ys"
   private val DefaultDeviceKey = "ljpg6ZkwShVv8aI12E2LP55Ep8vq1uYDPvX0DdTB"
+
+  private def clampInt(value: Int, min: Int, max: Int): Int =
+    math.max(min, math.min(max, value))
+
+  private def clampDouble(value: Double, min: Double, max: Double, default: Double): Double =
+    if (!value.isNaN && !value.isInfinite) math.max(min, math.min(max, value))
+    else default
 
   def load(): Loaded = loadFrom(sys.env.get)
 
@@ -144,6 +160,10 @@ object AppConfig {
     , pollFailuresMax = getInt(get, "STREAM_HLS_POLL_FAILURES_MAX", 4)
     , recoveryLiveEdgeSegments = getInt(get, "STREAM_RECOVERY_LIVE_EDGE_SEGMENTS", 3)
     , maxStallSec = getInt(get, "STREAM_HLS_MAX_STALL_SEC", 60)
+    , paceSegments = getBoolTrue(get, "STREAM_HLS_PACE_SEGMENTS", true)
+    , paceRatio = clampDouble(getDouble(get, "STREAM_HLS_PACE_RATIO", 0.88), 0.50, 0.98, 0.88)
+    , paceTickMs = clampInt(getInt(get, "STREAM_HLS_PACE_TICK_MS", 25), 10, 100)
+    , initialBurstSegments = clampInt(getInt(get, "STREAM_HLS_INITIAL_BURST_SEGMENTS", 2), 0, 10)
     )
     val stream = StreamConfig(
       backend = getStreamBackend(get)
@@ -152,6 +172,11 @@ object AppConfig {
     , metricsIntervalSec = getInt(get, "STREAM_METRICS_INTERVAL_SEC", 30)
     , freezeThresholdSec = getInt(get, "STREAM_FREEZE_THRESHOLD_SEC", 10)
     , audioLossTimeoutSec = getInt(get, "STREAM_AUDIO_LOSS_TIMEOUT_SEC", 30)
+    , primeAudioBeforeKeyframe = getBoolTrue(get, "STREAM_PRIME_AUDIO_BEFORE_KEYFRAME", true)
+    , preAudioMaxPackets = clampInt(getInt(get, "STREAM_PRE_AUDIO_MAX_PACKETS", 4096), 0, 8192)
+    , gopReplayEnabled = getBoolTrue(get, "STREAM_GOP_REPLAY_ENABLED", true)
+    , gopReplayMaxMb = clampInt(getInt(get, "STREAM_GOP_REPLAY_MAX_MB", 8), 0, 32)
+    , gopReplayMaxSec = clampDouble(getDouble(get, "STREAM_GOP_REPLAY_MAX_SEC", 4.5), 0.0, 10.0, 4.5)
     )
     val logging = LoggingConfig(
       logLevel = get("LOG_LEVEL")
