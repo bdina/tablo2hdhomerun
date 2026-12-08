@@ -202,7 +202,7 @@ object Tablo2HDHomeRun {
 
   def logStartupConfig(config: AppConfig): Unit =
     log.info(
-      "[startup] ready version={} tabloGen={} tabloIp={} proxyIp={} proxyPort={} streamBackend={} metricsIntervalSec={} serviceMetricsIntervalSec={} enableMetricsEndpoint={} idleGraceSec={} tunerStatePollIntervalSec={} stallTimeoutSec={} tuneTimeoutSec={} recoveryTimeoutSec={} preRollKeepAlive={} mediaRoot={}"
+      "[startup] ready version={} tabloGen={} tabloIp={} proxyIp={} proxyPort={} streamBackend={} metricsIntervalSec={} serviceMetricsIntervalSec={} enableMetricsEndpoint={} idleGraceSec={} tunerStatePollIntervalSec={} stallTimeoutSec={} tuneTimeoutSec={} recoveryTimeoutSec={} preRollKeepAlive={} hlsPaceSegments={} primeAudioBeforeKeyframe={} gopReplayEnabled={} gopReplayMaxMb={} gopReplayMaxSec={} mediaRoot={}"
     , appVersion
     , config.tablo.gen.envValue
     , config.tablo.ipHost
@@ -218,6 +218,11 @@ object Tablo2HDHomeRun {
     , config.stream.resilient.tuneTimeoutSec
     , config.stream.resilient.recoveryTimeoutSec
     , config.proxy.enablePreRollKeepAlive
+    , config.stream.hls.paceSegments
+    , config.stream.primeAudioBeforeKeyframe
+    , config.stream.gopReplayEnabled
+    , config.stream.gopReplayMaxMb
+    , config.stream.gopReplayMaxSec
     , config.mediaRoot.getOrElse("none")
     )
 

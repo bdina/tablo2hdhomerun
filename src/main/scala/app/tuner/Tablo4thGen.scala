@@ -38,7 +38,7 @@ import DefaultJsonProtocol._
 import app.{AppContext, Tablo2HDHomeRun}
 import app.config.TabloAuthEnv
 import app.metrics.ServiceMetrics
-import app.stream.{HlsError, HlsPlaylistPoller, MpegTsSync, StreamBackend}
+import app.stream.{HlsError, HlsPlaylistPoller, MpegTsSync, RecentGopBuffer, StreamBackend}
 import app.sys.{LogConfig, SafeJson}
 import com.scalarometer.statistics.StopWatch
 
@@ -1475,6 +1475,7 @@ object Tablo4thGen {
       , metricsRef: AtomicReference[ app.stream.StreamMetrics.WindowSnapshot ] =
           new AtomicReference(app.stream.StreamMetrics.WindowSnapshot.initial)
       , isHealthy: () => Boolean = () => true
+      , gopBufferOpt: Option[RecentGopBuffer] = None
       )
 
       sealed trait Command extends Request
@@ -1614,6 +1615,7 @@ object Tablo4thGen {
         , clientId: ClientId
         , hubSource: Source[ByteString, NotUsed]
         , cachedHeadersRef: AtomicReference[MpegTsSync.CachedHeaders]
+        , gopBufferOpt: Option[RecentGopBuffer]
         , replyTo: ActorRef[Response.Acquire]
         ): Unit = {
           val current = cachedHeadersRef.get()
@@ -1633,7 +1635,19 @@ object Tablo4thGen {
           , occupied
           , tuners
           )
-          val primed = MpegTsSync.primeClientSource(hubSource, cachedHeadersRef, label = chLabel)
+          val streamCfg = Option(AppContext.config).map(_.stream)
+          val primeAudioBeforeKeyframe = streamCfg.forall(_.primeAudioBeforeKeyframe)
+          val preAudioMaxPackets = streamCfg.map(c => math.max(0, math.min(8192, c.preAudioMaxPackets))).getOrElse(4096)
+          val primed = MpegTsSync.primeClientSource(
+            hubSource
+          , cachedHeadersRef
+          , label = chLabel
+          , gopBufferOpt = gopBufferOpt
+          , primeAudioBeforeKeyframe = primeAudioBeforeKeyframe
+          , preAudioMaxPackets = preAudioMaxPackets
+          , onAudioPrimed = () => serviceMetrics.recordAudioPrimed()
+          , onGopReplayAttach = bytes => serviceMetrics.recordGopReplayAttach(bytes)
+          )
           replyTo ! Response.Attached(primed)
         }
 
@@ -1672,7 +1686,11 @@ object Tablo4thGen {
 
         def teardownAndRemove(channelId: ChannelId, teardown: () => Unit): Unit = {
           sessions.get(channelId).foreach {
-            case idle: SessionState.IdleGrace => idle.drainSwitch.foreach(_.shutdown())
+            case live: SessionState.Live =>
+              live.meta.gopBufferOpt.foreach(_.clear())
+            case idle: SessionState.IdleGrace =>
+              idle.drainSwitch.foreach(_.shutdown())
+              idle.meta.gopBufferOpt.foreach(_.clear())
             case _ => ()
           }
           sessions -= channelId
@@ -1795,11 +1813,11 @@ object Tablo4thGen {
 
               case Some(live: SessionState.Live) =>
                 if (live.clientIds.contains(clientId)) {
-                  attachClient(channelId, clientId, live.hubSource, live.cachedHeadersRef, replyTo)
+                  attachClient(channelId, clientId, live.hubSource, live.cachedHeadersRef, live.meta.gopBufferOpt, replyTo)
                 } else {
                   sessions += channelId -> live.copy(clientIds = live.clientIds + clientId)
                   syncGauges()
-                  attachClient(channelId, clientId, live.hubSource, live.cachedHeadersRef, replyTo)
+                  attachClient(channelId, clientId, live.hubSource, live.cachedHeadersRef, live.meta.gopBufferOpt, replyTo)
                 }
                 Behaviors.same
 
@@ -1816,7 +1834,7 @@ object Tablo4thGen {
                   , channelId.asString
                   , clientId.asString
                   )
-                  attachClient(channelId, clientId, idle.hubSource, idle.cachedHeadersRef, replyTo)
+                  attachClient(channelId, clientId, idle.hubSource, idle.cachedHeadersRef, idle.meta.gopBufferOpt, replyTo)
                 } else {
                   context.log.info(
                     "[session] evicting unhealthy idle-grace session channel={} channelId={} leaseId={} clientId={}"
@@ -1913,7 +1931,7 @@ object Tablo4thGen {
                 , occupied
                 , tuners
                 )
-                waiters.foreach(w => attachClient(channelId, w.clientId, hubSource, cachedHeadersRef, w.replyTo))
+                waiters.foreach(w => attachClient(channelId, w.clientId, hubSource, cachedHeadersRef, meta.gopBufferOpt, w.replyTo))
               case other =>
                 context.log.warn("[session] check-in unexpected state channelId={} state={}", channelId.asString, other)
                 val _ = Try(teardown())
@@ -2009,11 +2027,13 @@ object Tablo4thGen {
                 }
                 rejectWaiters(waiters, RejectReason.NoTuners)
               case (channelId, live: SessionState.Live) =>
+                live.meta.gopBufferOpt.foreach(_.clear())
                 Try(live.teardown()).failed.foreach { ex =>
                   context.log.warn("[session] shutdown teardown failed channelId={}", channelId.asString, ex)
                 }
               case (channelId, idle: SessionState.IdleGrace) =>
                 idle.drainSwitch.foreach(_.shutdown())
+                idle.meta.gopBufferOpt.foreach(_.clear())
                 Try(idle.teardown()).failed.foreach { ex =>
                   context.log.warn("[session] shutdown teardown failed channelId={}", channelId.asString, ex)
                 }
@@ -2373,6 +2393,25 @@ object Tablo4thGen {
           val attemptCount = new java.util.concurrent.atomic.AtomicInteger(0)
           val inRecovery = new AtomicBoolean(false)
           val isFrozen = new AtomicBoolean(false)
+          val streamCfg = Option(AppContext.config).map(_.stream)
+          val gopBufferOpt: Option[RecentGopBuffer] = {
+            val enabled = streamCfg.forall(_.gopReplayEnabled)
+            val maxMb = streamCfg.map(_.gopReplayMaxMb).getOrElse(8)
+            val maxSec = streamCfg.map(_.gopReplayMaxSec).getOrElse(4.5)
+            if (enabled && maxMb > 0 && !maxSec.isNaN && !maxSec.isInfinite && maxSec > 0.0) {
+              val clampedMaxMb = math.min(64, maxMb)
+              val clampedMaxTicks = math.min(5400000L, (maxSec * 90000.0).toLong)
+              Some(
+                new RecentGopBuffer(
+                  maxGops = 2
+                , maxBytes = clampedMaxMb * 1024 * 1024
+                , maxDurationTicks = clampedMaxTicks
+                )
+              )
+            } else {
+              None
+            }
+          }
 
           def streamFactory(): Source[ByteString, ?] = {
             val attempt = attemptCount.incrementAndGet()
@@ -2391,6 +2430,7 @@ object Tablo4thGen {
               )
             } else {
               inRecovery.set(true)
+              gopBufferOpt.foreach(_.clear())
               onSessionUnhealthy(leaseId, s"cold-retune-attempt-$attempt")
               serviceMetrics.recordColdRetune()
               val closedByTablo = sessionClosedByTablo.getAndSet(false)
@@ -2517,6 +2557,8 @@ object Tablo4thGen {
                     inRecovery.set(false)
                   }
                 }
+              , recentGopBuffer = gopBufferOpt
+              , onSeqHeaderInjected = () => serviceMetrics.recordSeqHeaderInjected()
               ))
               .viaMat(KillSwitches.single)(Keep.right)
               .watchTermination(Keep.both)
@@ -2545,12 +2587,14 @@ object Tablo4thGen {
                 val snap = latestMetricsRef.get()
                 snap.windowSec <= 0.0 || snap.feedQualityPct > 0.0 || snap.segs > 0L
               }
+          , gopBufferOpt = gopBufferOpt
           )
 
           val teardown: () => Unit = () => {
             if (tornDown.compareAndSet(false, true)) {
               cancelKeepalive()
               outerKillSwitch.shutdown()
+              gopBufferOpt.foreach(_.clear())
               endSessionIfNeeded(currentSession.get().token, None)
               log.info("[channel] teardown channel={} leaseId={} channelId={}", channelDisplay, leaseId, channelId)
             }
@@ -3518,6 +3562,7 @@ object Tablo4thGen {
     Try(scala.concurrent.Await.result(fut, timeout)).getOrElse(2)
   }
 
+  // TODO(security): SiliconDust HDHomeRun protocol compatibility requires unauthenticated LAN endpoints (/discover.json, /lineup.json, /auto/v*); deploy only on trusted LAN segments (see docs/USAGE.md).
   def routes(
     lineupActor: ActorRef[Lineup.LineupActor.Request]
   , sessionManager: ActorRef[Channel.SessionManager.Request]

@@ -3,7 +3,7 @@ package app.tuner
 import org.apache.pekko.NotUsed
 import org.apache.pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import org.apache.pekko.actor.typed.ActorRef
-import org.apache.pekko.stream.scaladsl.Source
+import org.apache.pekko.stream.scaladsl.{Sink, Source}
 import org.apache.pekko.util.ByteString
 import org.junit.runner.RunWith
 import org.scalatest.concurrent.Eventually
@@ -972,6 +972,72 @@ class Tablo4thGenSessionManagerSpec extends ScalaTestWithActorTestKit with AnyWo
         val _ = metrics.registry.contains("sessions.live") shouldBe false
         metrics.registry.contains("clients.active") shouldBe false
       }
+    }
+
+    "wire RecentGopBuffer into attachClient metrics and clear it on session teardown" in {
+      def tsPacket(pid: Int, payloadByte: Byte, cc: Int = 0): ByteString = {
+        val arr = new Array[Byte](188)
+        arr(0) = 0x47.toByte
+        arr(1) = (0x40 | ((pid >> 8) & 0x1f)).toByte
+        arr(2) = (pid & 0xff).toByte
+        arr(3) = (0x10 | (cc & 0x0f)).toByte
+        var i = 4
+        while (i < 188) {
+          arr(i) = payloadByte
+          i += 1
+        }
+        ByteString.fromArrayUnsafe(arr)
+      }
+
+      val pat = tsPacket(0x0000, 0x01.toByte)
+      val pmt = tsPacket(0x0100, 0x02.toByte)
+      val chunk1 = tsPacket(0x0101, 0x11.toByte, cc = 0)
+      val chunk2 = tsPacket(0x0101, 0x22.toByte, cc = 1)
+
+      val gopBuffer = new app.stream.RecentGopBuffer(maxGops = 2, maxBytes = 1024 * 1024, maxDurationTicks = 405000L)
+      gopBuffer.recordChunk(chunk1, firstKeyframePacketByteOffset = 0, latestVideoPts = app.stream.MpegTsTypes.OptPts(90000L))
+      gopBuffer.recordChunk(chunk2, firstKeyframePacketByteOffset = -1, latestVideoPts = app.stream.MpegTsTypes.OptPts(93003L))
+      val _ = gopBuffer.currentBytes should be > 0
+
+      val headersRef = new AtomicReference(
+        app.stream.MpegTsSync.CachedHeaders(
+          pat = Some(pat)
+        , pmt = Some(pmt)
+        , videoPid = Some(0x0101)
+        )
+      )
+
+      val metrics = new app.metrics.ServiceMetrics()
+      val selfRef = new AtomicReference[ActorRef[Request]](null)
+      val mgr = testKit.spawn(
+        SessionManager(
+          startRunner = { (_, self) => selfRef.set(self) }
+        , totalTuners = 2
+        , idleGrace = 100.millis
+        , serviceMetrics = metrics
+        )
+      )
+
+      val probe = testKit.createTestProbe[Response.Acquire]()
+      mgr ! Request.Acquire("ch-gop-wire", "client-a", probe.ref)
+      val _ = eventually(timeout(3.seconds), interval(50.millis)) {
+        selfRef.get() should not be null
+      }
+
+      val sessionMeta = meta("tok-gop").copy(leaseId = "lease-gop", gopBufferOpt = Some(gopBuffer))
+      selfRef.get() ! Command.CheckIn("ch-gop-wire", sessionMeta, Source.single(chunk2), () => (), headersRef)
+      val attached = probe.expectMessageType[Response.Attached]
+
+      val outBytes = attached.source.runWith(Sink.fold(ByteString.empty)(_ ++ _)).futureValue
+      val _ = outBytes.length shouldBe (headersRef.get().syncPrefix.length + chunk1.length + chunk2.length)
+      val _ = metrics.streamGopReplayAttaches.value shouldBe 1L
+      val _ = metrics.streamGopReplayBytes.value shouldBe chunk1.length.toLong
+
+      mgr ! Request.Release("ch-gop-wire", "client-a")
+      val _ = eventually(timeout(3.seconds), interval(50.millis)) {
+        gopBuffer.currentBytes shouldBe 0
+      }
+      testKit.stop(mgr)
     }
   }
 }
