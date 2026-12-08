@@ -3223,5 +3223,57 @@ class MpegTsSyncSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with
       val _ = transitions.get(0) shouldBe true
       transitions.get(1) shouldBe false
     }
+
+    "cacheFlow should inject 22-byte 0xB3+0xB5 sequence header before bare 0xB8 GOP packets once locked with monotonic CC" in {
+      val videoPid = 0x0101
+      val pat = buildPatPacket(0x0100)
+      val pmt = buildFullPmtPacket(pmtPid = 0x0100, pcrPid = videoPid, videoPid = videoPid)
+      val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](MpegTsSync.CachedHeaders())
+      val injectedCount = new java.util.concurrent.atomic.AtomicInteger(0)
+
+      val seq22 = Array[Byte](
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0xB3.toByte,
+        0x78.toByte, 0x04.toByte, 0x38.toByte, 0x12.toByte,
+        0x34.toByte, 0x56.toByte, 0x78.toByte, 0x98.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0xB5.toByte,
+        0x14.toByte, 0x82.toByte, 0x00.toByte, 0x01.toByte,
+        0x00.toByte, 0x00.toByte
+      )
+
+      def makeSeq22Packet(pts: Long, cc: Int): ByteString = {
+        val arr = buildVideoPesPacket(videoPid, pts = pts, cc = cc, isKeyframe = false).toArray
+        System.arraycopy(seq22, 0, arr, 18, seq22.length)
+        ByteString(arr)
+      }
+
+      val p1 = makeSeq22Packet(90000L, cc = 0)
+      val p2 = makeSeq22Packet(120000L, cc = 1)
+      val bareGop = withCc(buildKeyframePacket(videoPid, isH264 = false, isGop = true), cc = 2, pusi = true)
+
+      val out = Source(List(pat, pmt, p1, p2, bareGop))
+        .via(
+          MpegTsSync.cacheFlow(
+            cachedHeadersRef
+          , freezeThreshold = Duration.Zero
+          , onSeqHeaderInjected = () => { val _ = injectedCount.incrementAndGet() }
+          )
+        )
+        .runWith(Sink.fold(ByteString.empty)(_ ++ _))
+        .futureValue
+
+      val _ = injectedCount.get() shouldBe 1
+      val _ = cachedHeadersRef.get().lockedSeqHeader.map(_.length) shouldBe Some(22)
+      // PAT (1) + PMT (1) + p1 (1) + p2 (1) + injected 0xB3+0xB5 (1) + bareGop (1) = 6 packets
+      val _ = out.length shouldBe (6 * 188)
+
+      val injectedPkt = out.slice(4 * 188, 5 * 188).toArray
+      val _ = (((injectedPkt(1) & 0x1F) << 8) | (injectedPkt(2) & 0xFF)) shouldBe videoPid
+      val _ = FreezeFramePacer.hasMpeg2SequenceHeader(injectedPkt, 0, 188) shouldBe true
+      val _ = FreezeFramePacer.parseMpeg2SequenceExtension(injectedPkt, 0, 188) shouldBe Some(ByteString.fromArray(seq22, 12, 10))
+
+      val bareGopOut = out.slice(5 * 188, 6 * 188).toArray
+      val _ = (injectedPkt(3) & 0x0F) shouldBe 2
+      (bareGopOut(3) & 0x0F) shouldBe 3
+    }
   }
 }

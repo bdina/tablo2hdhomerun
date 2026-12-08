@@ -308,6 +308,7 @@ object MpegTsSync {
   , minLiveVideoFramesForAudioLoss: Long = AudioLossMonitor.DefaultMinLiveVideoFrames
   , clockNanos: () => Long = () => System.nanoTime()
   , onFreezeStateChanged: Boolean => Unit = _ => ()
+  , onSeqHeaderInjected: () => Unit = () => ()
   ): Flow[ByteString, ByteString, NotUsed] =
     Flow.fromGraph(
       new CacheStage(
@@ -324,6 +325,7 @@ object MpegTsSync {
       , minLiveVideoFramesForAudioLoss
       , clockNanos
       , onFreezeStateChanged
+      , onSeqHeaderInjected
       )
     )
 
@@ -498,6 +500,7 @@ object MpegTsSync {
   , minLiveVideoFramesForAudioLoss: Long
   , clockNanos: () => Long
   , onFreezeStateChanged: Boolean => Unit
+  , onSeqHeaderInjected: () => Unit
   ) extends GraphStage[FlowShape[ByteString, ByteString]] {
     val in: Inlet[ByteString] = Inlet("MpegTsSync.in")
     val out: Outlet[ByteString] = Outlet("MpegTsSync.out")
@@ -1629,6 +1632,17 @@ object MpegTsSync {
                       mediaClockAnchorPts = lastOutputPts
                       mediaClockAnchorNanos = now
                     }
+                  }
+                }
+                if (isMpeg2 && isKeyStart && pktPayloadLen > 0 && !FreezeFramePacer.hasMpeg2SequenceHeader(arr, pktPayloadOffset, pktPayloadLen)) {
+                  seqHeaderState.lockedHeader.foreach { lockedHdr =>
+                    val seqPkt = FreezeFramePacer.synthesizeSequenceHeaderPacket(
+                      pid
+                    , lockedHdr
+                    , nextOutboundCc(pid, hasPayload = true)
+                    )
+                    val _ = outputBuilder ++= seqPkt
+                    onSeqHeaderInjected()
                   }
                 }
                 emitWithOutboundCc(arr, pos, pid, hasPayload = (pktAfc == 1 || pktAfc == 3), outputBuilder)
