@@ -15,7 +15,7 @@ Our goal is to allow you to leave a fringe channel playing all day in Plex compl
 - HDHomeRun device emulation for TabloTV
 - 4th Generation Tablo support (Tablo account / Lighthouse auth)
 - Live TV streaming via MPEG-TS with cold-start keepalive to eliminate client timeouts
-- Resilient HLS session management with automatic tuner recovery, zero seen-content replay at live edge, and idle grace retention
+- Resilient HLS session management with automatic tuner recovery, zero seen-content replay at live edge, idle grace retention, and Direct Stream / Roku Matroska hardening (adaptive live-edge HLS segment pacing, bounded recent-GOP fast-attach replay, pre-keyframe silent audio priming, and in-band MPEG-2 sequence header injection)
 - Plex-optimized stream resilience: keeps clients playing with frozen video during background tuner re-tunes, preventing fatal playback error modals
 - Periodic stream quality operational logging (`[stream:metrics]`) and SiliconDust HDHomeRun `GET /status.json` tuner telemetry endpoint (`SignalStrengthPercent`, `SignalQualityPercent`, `SymbolQualityPercent`, `NetworkRate`)
 - XMLTV program guide generation
@@ -125,6 +125,15 @@ gradle -PrequireCleanVersion=true shadowJar
 | `SERVICE_METRICS_INTERVAL_SEC` | `60` | Idle-gated `[service:metrics]` periodic log interval in seconds (`<= 0` disables) |
 | `ENABLE_METRICS_ENDPOINT` | `true` | Enable read-only `GET /metrics.json` service telemetry endpoint |
 | `STREAM_RECOVERY_TIMEOUT_SEC` | `0` | Total outage duration before ending stream (`0` = indefinite while viewer is tuned) |
+| `STREAM_HLS_PACE_SEGMENTS` | `true` | Enable adaptive live-edge intra-segment HLS pacing (`false` disables) |
+| `STREAM_HLS_PACE_RATIO` | `0.88` | Live-edge segment drain ratio of `#EXTINF` duration (clamped `0.50–0.98`) |
+| `STREAM_HLS_PACE_TICK_MS` | `25` | Tick interval in ms for TS-aligned paced slices (clamped `10–100`) |
+| `STREAM_HLS_INITIAL_BURST_SEGMENTS` | `2` | Initial unpaced segments per stream for fast startup (clamped `0–10`) |
+| `STREAM_PRIME_AUDIO_BEFORE_KEYFRAME` | `true` | Emit codec-matched silent audio primer before first keyframe (`false` disables) |
+| `STREAM_PRE_AUDIO_MAX_PACKETS` | `4096` | Max cold-tune packets held while learning primary audio format (clamped `0–8192`) |
+| `STREAM_GOP_REPLAY_ENABLED` | `true` | Enable bounded per-session `RecentGopBuffer` fast-attach (`false` disables) |
+| `STREAM_GOP_REPLAY_MAX_MB` | `8` | Max MiB retained in `RecentGopBuffer` per session (clamped `0–32`; `0` disables) |
+| `STREAM_GOP_REPLAY_MAX_SEC` | `4.5` | Max seconds retained in `RecentGopBuffer` per session (clamped `0.0–10.0`; `0.0` disables) |
 | `MEDIA_ROOT` | (none) | Optional media transcoding path |
 
 ## API Endpoints
@@ -133,7 +142,7 @@ gradle -PrequireCleanVersion=true shadowJar
 |----------|-------------|
 | `GET /discover.json` | Device discovery metadata |
 | `GET /status.json` | Per-tuner signal/feed/symbol quality and network bitrate status |
-| `GET /metrics.json` | Read-only service-wide Scalarometer JSON telemetry snapshot |
+| `GET /metrics.json` | Read-only service-wide Scalarometer JSON telemetry snapshot (includes `stream.audio_primed`, `stream.seq_headers_injected`, `stream.gop_replay.attaches`, `stream.gop_replay.bytes`, `hls.segs.paced`) |
 | `GET /lineup.json` | Channel lineup |
 | `GET /lineup_status.json` | Scan status |
 | `GET /channel/{id}` | Live MPEG-TS stream |
