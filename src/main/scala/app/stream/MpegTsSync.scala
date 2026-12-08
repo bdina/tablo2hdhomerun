@@ -320,6 +320,7 @@ object MpegTsSync {
   , minLiveVideoFramesForAudioLoss: Long = AudioLossMonitor.DefaultMinLiveVideoFrames
   , clockNanos: () => Long = () => System.nanoTime()
   , onFreezeStateChanged: Boolean => Unit = _ => ()
+  , recentGopBuffer: Option[RecentGopBuffer] = None
   , onSeqHeaderInjected: () => Unit = () => ()
   ): Flow[ByteString, ByteString, NotUsed] =
     Flow.fromGraph(
@@ -337,6 +338,7 @@ object MpegTsSync {
       , minLiveVideoFramesForAudioLoss
       , clockNanos
       , onFreezeStateChanged
+      , recentGopBuffer
       , onSeqHeaderInjected
       )
     )
@@ -473,32 +475,167 @@ object MpegTsSync {
     }
   }
 
+  private def prepareReplayBytes(
+    replayBytes: ByteString
+  , headers: CachedHeaders
+  , primeAudioBeforeKeyframe: Boolean
+  , onAudioPrimed: () => Unit
+  ): ByteString = {
+    val arr = replayBytes.toArray
+    val len = arr.length
+    val audioPidSet = headers.audioPids.toSet
+    var seenPusiAudioPids = Set.empty[Int]
+    var firstVideoAnchorTs: OptPts = OptPts.Empty
+    val firstAudioPtsByPid = scala.collection.mutable.Map.empty[Int, Long]
+    val cleanedBuilder = ByteString.newBuilder
+    cleanedBuilder.sizeHint(len)
+
+    var pos = 0
+    while (pos + PacketSize <= len) {
+      if (arr(pos) == 0x47.toByte) {
+        val pid = Pid.fromPacket(arr, pos)
+        val pusi = (arr(pos + 1) & 0x40) != 0
+        if (audioPidSet.contains(pid)) {
+          if (pusi) {
+            seenPusiAudioPids = seenPusiAudioPids + pid
+            if (!firstAudioPtsByPid.contains(pid)) {
+              val pesOff = FreezeFramePacer.findPesHeaderOffset(arr, pos)
+              if (pesOff >= 0) {
+                val aPts = FreezeFramePacer.readPesPts(arr, pesOff, pos + PacketSize)
+                if (aPts >= 0L) {
+                  val _ = firstAudioPtsByPid.put(pid, aPts)
+                }
+              }
+            }
+            val _ = cleanedBuilder.putBytes(arr, pos, PacketSize)
+          } else if (seenPusiAudioPids.contains(pid)) {
+            val _ = cleanedBuilder.putBytes(arr, pos, PacketSize)
+          }
+        } else {
+          if (headers.videoPid.contains(pid) && firstVideoAnchorTs.isEmpty) {
+            val pesOff = FreezeFramePacer.findPesHeaderOffset(arr, pos)
+            if (pesOff >= 0) {
+              val vPts = OptPts.fromRaw(FreezeFramePacer.readPesPts(arr, pesOff, pos + PacketSize))
+              if (vPts.isDefined) {
+                val vDts = OptPts.fromRaw(FreezeFramePacer.readPesDts(arr, pesOff, pos + PacketSize))
+                firstVideoAnchorTs =
+                  if (vDts.isDefined && vDts.get.signedDiff(vPts.rawValue) < 0L) vDts else vPts
+              }
+            }
+          }
+          val _ = cleanedBuilder.putBytes(arr, pos, PacketSize)
+        }
+      }
+      pos += PacketSize
+    }
+
+    val cleanedReplay = cleanedBuilder.result()
+    if (!primeAudioBeforeKeyframe || headers.audioPids.isEmpty || firstVideoAnchorTs.isEmpty) {
+      cleanedReplay
+    } else {
+      val primerBuilder = ByteString.newBuilder
+      var primedAny = false
+      headers.audioPids.distinct.foreach { apid =>
+        headers.audioFormats.get(apid).foreach { fmt =>
+          val anchor = firstAudioPtsByPid
+            .get(apid)
+            .filter(a => PtsTicks(a).signedDiff(firstVideoAnchorTs.rawValue) < 0L)
+            .getOrElse(firstVideoAnchorTs.rawValue)
+          val step = FreezeFramePacer.audioFrameStepTicks(headers.audioStreamTypes.get(apid), Some(fmt))
+          val primerAnchor =
+            if (firstAudioPtsByPid.contains(apid)) anchor
+            else PtsTicks(anchor).advance(-step).value
+          val _ = primerBuilder ++= synthesizePreKeyframeAudioPrimerPacket(
+            apid
+          , headers.audioStreamTypes.get(apid)
+          , fmt
+          , primerAnchor
+          )
+          primedAny = true
+        }
+      }
+      if (primedAny) {
+        onAudioPrimed()
+        primerBuilder.result() ++ cleanedReplay
+      } else {
+        cleanedReplay
+      }
+    }
+  }
+
   def primeClientSource(
     source: Source[ByteString, NotUsed]
   , cachedHeadersRef: AtomicReference[CachedHeaders]
   , label: String = ""
+  , gopBufferOpt: Option[RecentGopBuffer] = None
   , primeAudioBeforeKeyframe: Boolean = configuredPrimeAudioBeforeKeyframe
   , preAudioMaxPackets: Int = configuredPreAudioMaxPackets
   , onAudioPrimed: () => Unit = () => ()
+  , onGopReplayAttach: Long => Unit = _ => ()
   ): Source[ByteString, NotUsed] =
     Source.lazySource { () =>
       val headers = cachedHeadersRef.get()
-      val aligned = source.via(
-        alignToIFrame(
-          videoPid = headers.videoPid
-        , videoStreamType = headers.videoStreamType
-        , audioPids = headers.audioPids
-        , audioStreamTypes = headers.audioStreamTypes
-        , lockedSeqHeader = headers.lockedSeqHeader
-        , label = label
-        , initialAudioFormats = headers.audioFormats
-        , primeAudioBeforeKeyframe = primeAudioBeforeKeyframe
-        , preAudioMaxPackets = preAudioMaxPackets
-        , onAudioPrimed = onAudioPrimed
+      val useGopReplay = gopBufferOpt.exists(_.isEnabled) && !headers.isEmpty
+      if (!useGopReplay) {
+        val aligned = source.via(
+          alignToIFrame(
+            videoPid = headers.videoPid
+          , videoStreamType = headers.videoStreamType
+          , audioPids = headers.audioPids
+          , audioStreamTypes = headers.audioStreamTypes
+          , lockedSeqHeader = headers.lockedSeqHeader
+          , label = label
+          , initialAudioFormats = headers.audioFormats
+          , primeAudioBeforeKeyframe = primeAudioBeforeKeyframe
+          , preAudioMaxPackets = preAudioMaxPackets
+          , onAudioPrimed = onAudioPrimed
+          )
         )
-      )
-      if (headers.isEmpty) aligned
-      else Source.single(headers.syncPrefix).concat(aligned)
+        if (headers.isEmpty) aligned
+        else Source.single(headers.syncPrefix).concat(aligned)
+      } else {
+        source.prefixAndTail(1).flatMapConcat { case (firstSeq, tailSource) =>
+          firstSeq.headOption match {
+            case Some(firstLiveChunk) =>
+              val curHeaders = cachedHeadersRef.get()
+              gopBufferOpt.flatMap(_.replayPrefixBefore(firstLiveChunk)) match {
+                case Some(replaySlice) if replaySlice.bytes.nonEmpty =>
+                  val preparedReplayBytes = prepareReplayBytes(
+                    replaySlice.bytes
+                  , curHeaders
+                  , primeAudioBeforeKeyframe
+                  , onAudioPrimed
+                  )
+                  onGopReplayAttach(replaySlice.bytes.length.toLong)
+                  val labelSuffix = if (label.nonEmpty) s" label=$label" else ""
+                  log.info(
+                    s"[mpegts]$labelSuffix Fast-attached with recent GOP replay (${replaySlice.bytes.length} bytes, gops=${replaySlice.gopCount})"
+                  )
+                  Source(List(curHeaders.syncPrefix, preparedReplayBytes, firstLiveChunk))
+                    .concat(tailSource)
+                case _ =>
+                  val aligned = Source.single(firstLiveChunk).concat(tailSource).via(
+                    alignToIFrame(
+                      videoPid = curHeaders.videoPid
+                    , videoStreamType = curHeaders.videoStreamType
+                    , audioPids = curHeaders.audioPids
+                    , audioStreamTypes = curHeaders.audioStreamTypes
+                    , lockedSeqHeader = curHeaders.lockedSeqHeader
+                    , label = label
+                    , initialAudioFormats = curHeaders.audioFormats
+                    , primeAudioBeforeKeyframe = primeAudioBeforeKeyframe
+                    , preAudioMaxPackets = preAudioMaxPackets
+                    , onAudioPrimed = onAudioPrimed
+                    )
+                  )
+                  if (curHeaders.isEmpty) aligned
+                  else Source.single(curHeaders.syncPrefix).concat(aligned)
+              }
+            case None =>
+              Source.empty
+          }
+        }
+      }
     }.mapMaterializedValue(_ => NotUsed).via(normalizeClientCcFlow)
 
   private[stream] enum SeqHeaderLockEvent derives CanEqual {
@@ -648,6 +785,7 @@ object MpegTsSync {
   , minLiveVideoFramesForAudioLoss: Long
   , clockNanos: () => Long
   , onFreezeStateChanged: Boolean => Unit
+  , recentGopBuffer: Option[RecentGopBuffer]
   , onSeqHeaderInjected: () => Unit
   ) extends GraphStage[FlowShape[ByteString, ByteString]] {
     val in: Inlet[ByteString] = Inlet("MpegTsSync.in")
@@ -736,6 +874,7 @@ object MpegTsSync {
       private var pendingMetricOutlierPts: OptPts = OptPts.Empty
       private var latestVideoPts: OptPts = OptPts.Empty
       private var latestAudioPts: OptPts = OptPts.Empty
+      private var firstKeyframeOffsetInOutput: Int = -1
       private var initialSnapshotPublished: Boolean = false
       private val audioLossConfig: AudioLossMonitor.Config = AudioLossMonitor.Config(
         timeout = audioLossTimeout
@@ -1136,6 +1275,7 @@ object MpegTsSync {
         latestAudioPts = OptPts.Empty
         pendingMetricOutlierPts = OptPts.Empty
         audioLossState = audioLossState.onDiscontinuity
+        recentGopBuffer.foreach(_.clear())
       }
 
       private def recordAcceptedInputVideoPts(inPts: PtsTicks, inPtsOpt: OptPts): Unit = {
@@ -1782,6 +1922,9 @@ object MpegTsSync {
                     }
                   }
                 }
+                if (isKeyStart && firstKeyframeOffsetInOutput < 0) {
+                  firstKeyframeOffsetInOutput = outputBuilder.length
+                }
                 if (isMpeg2 && isKeyStart && pktPayloadLen > 0 && !FreezeFramePacer.hasMpeg2SequenceHeader(arr, pktPayloadOffset, pktPayloadLen)) {
                   seqHeaderState.lockedHeader.foreach { lockedHdr =>
                     val seqPkt = FreezeFramePacer.synthesizeSequenceHeaderPacket(
@@ -1958,6 +2101,7 @@ object MpegTsSync {
                 )
                 freezeActive = true
                 clearAllAudioGapFill()
+                recentGopBuffer.foreach(_.clear())
                 onFreezeStateChanged(true)
               }
               audioLossState = audioLossState.onPause
@@ -2018,6 +2162,7 @@ object MpegTsSync {
           }
           var pos = 0
           var updated = cachedHeadersRef.get()
+          firstKeyframeOffsetInOutput = -1
           val outputBuilder = ByteString.newBuilder
           outputBuilder.sizeHint(len)
 
@@ -2106,6 +2251,9 @@ object MpegTsSync {
 
           val result = outputBuilder.result()
           if (result.nonEmpty) {
+            if (!freezeActive) {
+              recentGopBuffer.foreach(_.recordChunk(result, firstKeyframeOffsetInOutput, latestVideoPts))
+            }
             push(out, result)
           } else {
             if (!hasBeenPulled(in)) {
@@ -2121,6 +2269,7 @@ object MpegTsSync {
             val _ = carry.copyToArray(0, arr, 0, len)
             var pos = 0
             var updated = cachedHeadersRef.get()
+            firstKeyframeOffsetInOutput = -1
             val outputBuilder = ByteString.newBuilder
             outputBuilder.sizeHint(len)
             while (pos + PacketSize <= len) {
@@ -2145,6 +2294,9 @@ object MpegTsSync {
             }
             val result = outputBuilder.result()
             if (result.nonEmpty) {
+              if (!freezeActive) {
+                recentGopBuffer.foreach(_.recordChunk(result, firstKeyframeOffsetInOutput, latestVideoPts))
+              }
               emit(out, result)
             }
           }

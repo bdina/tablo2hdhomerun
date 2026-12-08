@@ -3414,6 +3414,98 @@ class MpegTsSyncSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with
       emitted shouldBe (key ++ p1 ++ p2)
     }
 
+    "RecentGopBuffer and primeClientSource should fast-attach mid-GOP with zero missing packets, zero duplicates, and continuous CC" in {
+      val videoPid = 0x0101
+      val audioPid = 0x0102
+      val pat = buildPatPacket(0x0100)
+      val pmt = buildFullPmtPacketWithAudio(
+        pmtPid = 0x0100
+      , pcrPid = videoPid
+      , videoPid = videoPid
+      , videoStreamType = 0x02
+      , audioPid = audioPid
+      , audioStreamType = 0x0F
+      )
+      val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](MpegTsSync.CachedHeaders())
+      val gopBuffer = new RecentGopBuffer(maxGops = 2, maxBytes = 1024 * 1024, maxDurationTicks = 405000L)
+
+      val rawChunks = Vector(
+        pat ++ pmt ++ buildVideoPesPacket(videoPid, pts = 90000L, cc = 0, isKeyframe = true) ++ buildAdtsAudioPesPacket(audioPid, pts = 90000L, cc = 0)
+      , buildVideoPesPacket(videoPid, pts = 93003L, cc = 1, sliceRow = Some(1)) ++ buildAdtsAudioPesPacket(audioPid, pts = 91920L, cc = 1)
+      , buildVideoPesPacket(videoPid, pts = 120000L, cc = 2, isKeyframe = true) ++ buildAdtsAudioPesPacket(audioPid, pts = 120000L, cc = 2)
+      , buildVideoPesPacket(videoPid, pts = 123003L, cc = 3, sliceRow = Some(1)) ++ buildAdtsAudioPesPacket(audioPid, pts = 121920L, cc = 3)
+      , buildVideoPesPacket(videoPid, pts = 126006L, cc = 4, sliceRow = Some(1)) ++ buildAdtsAudioPesPacket(audioPid, pts = 123840L, cc = 4)
+      , buildVideoPesPacket(videoPid, pts = 129009L, cc = 5, sliceRow = Some(1)) ++ buildAdtsAudioPesPacket(audioPid, pts = 125760L, cc = 5)
+      )
+
+      val emittedChunks = Source(rawChunks)
+        .via(
+          MpegTsSync.cacheFlow(
+            cachedHeadersRef
+          , freezeThreshold = Duration.Zero
+          , audioLossTimeout = Duration.Zero
+          , recentGopBuffer = Some(gopBuffer)
+          )
+        )
+        .runWith(Sink.seq)
+        .futureValue
+
+      val _ = emittedChunks.size shouldBe 6
+      val replayAttachedBytes = new java.util.concurrent.atomic.AtomicLong(0L)
+      val audioPrimedCount = new java.util.concurrent.atomic.AtomicInteger(0)
+
+      // Client attaches at chunk #5 (index 4), mid-GOP #2
+      val clientOut = MpegTsSync.primeClientSource(
+        Source(emittedChunks.drop(4).toList)
+      , cachedHeadersRef
+      , gopBufferOpt = Some(gopBuffer)
+      , primeAudioBeforeKeyframe = true
+      , onAudioPrimed = () => { val _ = audioPrimedCount.incrementAndGet() }
+      , onGopReplayAttach = bytes => replayAttachedBytes.set(bytes)
+      ).runWith(Sink.fold(ByteString.empty)(_ ++ _)).futureValue
+
+      val _ = replayAttachedBytes.get() should be > 0L
+      val _ = audioPrimedCount.get() shouldBe 1
+
+      val totalPkts = clientOut.length / 188
+      val _ = (clientOut.length % 188) shouldBe 0
+      val lastCcByPid = scala.collection.mutable.Map.empty[Int, Int]
+      val videoPtsSeq = scala.collection.mutable.ArrayBuffer.empty[Long]
+      val audioPtsSeq = scala.collection.mutable.ArrayBuffer.empty[Long]
+
+      var idx = 0
+      while (idx < totalPkts) {
+        val pkt = clientOut.slice(idx * 188, (idx + 1) * 188).toArray
+        val pid = ((pkt(1) & 0x1F) << 8) | (pkt(2) & 0xFF)
+        val afc = (pkt(3) & 0x30) >> 4
+        val cc = pkt(3) & 0x0F
+        if (pid != MpegTsSync.NullPid) {
+          val isDisc = (afc == 2 || afc == 3) && (pkt(4) & 0xFF) >= 1 && (pkt(5) & 0x80) != 0
+          if (isDisc) {
+            val _ = lastCcByPid.remove(pid)
+          } else if (afc == 1 || afc == 3) {
+            lastCcByPid.get(pid).foreach { prev =>
+              val _ = cc shouldBe ((prev + 1) & 0x0F)
+            }
+            val _ = lastCcByPid.put(pid, cc)
+          }
+        }
+        val pesOff = FreezeFramePacer.findPesHeaderOffset(pkt, 0)
+        if (pesOff >= 0) {
+          val pts = FreezeFramePacer.readPesPts(pkt, pesOff, 188)
+          if (pts >= 0L) {
+            if (pid == videoPid) videoPtsSeq += pts
+            else if (pid == audioPid) audioPtsSeq += pts
+          }
+        }
+        idx += 1
+      }
+
+      val _ = videoPtsSeq.toList shouldBe List(90000L, 93003L, 120000L, 123003L, 126006L, 129009L)
+      val _ = audioPtsSeq.head should be < 90000L
+      audioPtsSeq.tail.toList shouldBe List(90000L, 91920L, 120000L, 121920L, 123840L, 125760L)
+    }
+
     "cacheFlow should inject 22-byte 0xB3+0xB5 sequence header before bare 0xB8 GOP packets once locked with monotonic CC" in {
       val videoPid = 0x0101
       val pat = buildPatPacket(0x0100)
