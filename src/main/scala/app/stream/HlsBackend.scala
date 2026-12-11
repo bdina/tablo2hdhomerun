@@ -7,9 +7,8 @@ import pekko.actor.typed.ActorSystem
 import pekko.http.scaladsl
 
 import scaladsl.Http
-import scaladsl.model.{HttpRequest, StatusCodes}
+import scaladsl.model.{HttpRequest, HttpResponse, StatusCodes}
 import scaladsl.model.headers.{ByteRange, Range}
-import scaladsl.unmarshalling.Unmarshal
 
 import pekko.stream.OverflowStrategy
 import pekko.stream.scaladsl.Source
@@ -42,6 +41,47 @@ object HlsBackend extends StreamBackend {
       case HlsPlaylistPoller.Fail(err) => Future.failed(err)
     }
 
+  private[stream] def executeWithTimeout[A](
+    requestFuture: => Future[HttpResponse]
+  , timeout: FiniteDuration
+  , scheduler: pekko.actor.Scheduler
+  , isClosed: () => Boolean = () => false
+  )(
+    handleResponse: (HttpResponse, FiniteDuration) => Future[A]
+  )(using ec: scala.concurrent.ExecutionContext, mat: pekko.stream.Materializer): Future[A] = {
+    val safeTimeout = if (timeout.toMillis > 0L) timeout else 1.second
+    val deadlineNanos = System.nanoTime() + safeTimeout.toNanos
+    val promise = scala.concurrent.Promise[A]()
+    val timedOut = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val timeoutTask = scheduler.scheduleOnce(safeTimeout) {
+      if (timedOut.compareAndSet(false, true)) {
+        val _ = promise.tryFailure(HlsError.PlaylistTimeout(safeTimeout.toMillis))
+      }
+    }(using ec)
+
+    requestFuture.onComplete {
+      case Success(response) =>
+        if (timedOut.get() || isClosed() || promise.isCompleted) {
+          val _ = timeoutTask.cancel()
+          val _ = response.entity.discardBytes()
+          if (isClosed()) {
+            val _ = promise.tryFailure(HlsError.PlaylistTimeout(safeTimeout.toMillis))
+          }
+        } else {
+          val remaining = math.max(1L, deadlineNanos - System.nanoTime()).nanos
+          handleResponse(response, remaining).onComplete { result =>
+            val _ = timeoutTask.cancel()
+            val _ = promise.tryComplete(result)
+          }(using ec)
+        }
+      case Failure(ex) =>
+        val _ = timeoutTask.cancel()
+        val _ = promise.tryFailure(ex)
+    }(using ec)
+
+    promise.future
+  }
+
   type SegmentInfo = HlsPlaylistPoller.SegmentInfo
   type PollState = HlsPlaylistPoller.PollState
   type WithMaterializer[A] = pekko.stream.Materializer ?=> A
@@ -64,6 +104,8 @@ object HlsBackend extends StreamBackend {
     val lastSeqOut = new java.util.concurrent.atomic.AtomicInteger(initialSeq)
     val hlsConfig = AppContext.config.stream.hls
     val heartbeatSec = hlsConfig.heartbeatSec
+    val playlistTimeout = math.max(1, hlsConfig.playlistTimeoutSec).seconds
+    val scheduler: pekko.actor.Scheduler = system.classicSystem.scheduler
     val pacerConfig = HlsSegmentPacer.Config(
       enabled = hlsConfig.paceSegments
     , paceRatio = hlsConfig.paceRatio
@@ -71,34 +113,38 @@ object HlsBackend extends StreamBackend {
     , initialBurstSegments = hlsConfig.initialBurstSegments
     )
     var heartbeatTask: Option[org.apache.pekko.actor.Cancellable] = None
-    def fetchPlaylistBody(url: String): WithMaterializer[Future[String]] =
-      fetchPlaylist(url, HlsPlaylistFetch.Validators()).flatMap {
+    def fetchPlaylistBody(url: String, isClosed: () => Boolean): WithMaterializer[Future[String]] =
+      fetchPlaylist(url, HlsPlaylistFetch.Validators(), isClosed).flatMap {
         case Left(body) => Future.successful(body)
         case Right(_) => Future.failed(HlsError.UnexpectedNotModified)
       }
     def fetchPlaylist(
       url: String
     , validators: HlsPlaylistFetch.Validators
+    , isClosed: () => Boolean
     ): WithMaterializer[Future[Either[String, Unit]]] = {
       val headers = HlsPlaylistFetch.conditionalHeaders(validators)
       val request = HttpRequest(uri = url).withHeaders(headers)
-      http.singleRequest(request).flatMap { response =>
+      executeWithTimeout(http.singleRequest(request), playlistTimeout, scheduler, isClosed) { (response, remaining) =>
         if (response.status == StatusCodes.NotModified) {
           val _ = response.entity.discardBytes()
           Future.successful(Right(()))
         } else if (response.status.isSuccess()) {
-          Unmarshal(response.entity).to[String].map(body => Left(body))
+          response.entity.toStrict(remaining).map(strict => Left(strict.data.utf8String))
         } else {
           val _ = response.entity.discardBytes()
           Future.failed(HlsError.PlaylistFetchError(response.status))
         }
       }
     }
-    def fetchPlaylistWithState(state: PollState): WithMaterializer[Future[(PollState, Option[String])]] = {
+    def fetchPlaylistWithState(
+      state: PollState
+    , isClosed: () => Boolean
+    ): WithMaterializer[Future[(PollState, Option[String])]] = {
       val validators = HlsPlaylistFetch.fromPollState(state)
       val headers = HlsPlaylistFetch.conditionalHeaders(validators)
       val request = HttpRequest(uri = state.baseUrl).withHeaders(headers)
-      http.singleRequest(request).flatMap { response =>
+      executeWithTimeout(http.singleRequest(request), playlistTimeout, scheduler, isClosed) { (response, remaining) =>
         val responseValidators = HlsPlaylistFetch.extractValidators(response.headers)
         val nextValidators = HlsPlaylistFetch.Validators(
           etag = responseValidators.etag.orElse(validators.etag)
@@ -109,7 +155,7 @@ object HlsBackend extends StreamBackend {
           val _ = response.entity.discardBytes()
           Future.successful((nextState, None))
         } else if (response.status.isSuccess()) {
-          Unmarshal(response.entity).to[String].map(body => (nextState, Some(body)))
+          response.entity.toStrict(remaining).map(strict => (nextState, Some(strict.data.utf8String)))
         } else {
           val _ = response.entity.discardBytes()
           Future.failed(HlsError.PlaylistFetchError(response.status))
@@ -173,35 +219,39 @@ object HlsBackend extends StreamBackend {
       }
       attemptFetch(maxSegmentRetries)
     }
-    def resolveMediaPlaylistUrl(url: String): WithMaterializer[Future[String]] =
-      fetchPlaylistBody(url).flatMap { body =>
-        val lines = body.linesIterator.map(_.trim).filter(_.nonEmpty).toVector
-        val isMaster = lines.exists(_.startsWith("#EXT-X-STREAM-INF"))
-        if (isMaster) {
-          val variantUriOpt = lines.zipWithIndex.find(_._1.startsWith("#EXT-X-STREAM-INF")).flatMap { case (_, i) =>
-            if (i + 1 < lines.length) {
-              val next = lines(i + 1).trim
-              if (!next.startsWith("#") && next.nonEmpty) Some(next) else None
-            } else None
-          }
-          variantUriOpt match {
-            case Some(relative) =>
-              val resolved = M3U8.resolveSegmentUri(relative, url)
-              log.debug("[stream:hls] master playlist variant={}", resolved)
-              resolveMediaPlaylistUrl(resolved)
-            case None => Future.successful(url)
-          }
-        } else {
-          val playlist = M3U8.parse(body)
-          if (playlist.segments.nonEmpty) {
-            Future.successful(url)
-          } else {
-            val m3u8Line = lines.find(line => !line.startsWith("#") && line.contains(".m3u8"))
-            m3u8Line match {
+    def resolveMediaPlaylistUrl(url: String, isClosed: () => Boolean): WithMaterializer[Future[String]] =
+      if (isClosed()) {
+        Future.successful(url)
+      } else {
+        fetchPlaylistBody(url, isClosed).flatMap { body =>
+          val lines = body.linesIterator.map(_.trim).filter(_.nonEmpty).toVector
+          val isMaster = lines.exists(_.startsWith("#EXT-X-STREAM-INF"))
+          if (isMaster) {
+            val variantUriOpt = lines.zipWithIndex.find(_._1.startsWith("#EXT-X-STREAM-INF")).flatMap { case (_, i) =>
+              if (i + 1 < lines.length) {
+                val next = lines(i + 1).trim
+                if (!next.startsWith("#") && next.nonEmpty) Some(next) else None
+              } else None
+            }
+            variantUriOpt match {
               case Some(relative) =>
                 val resolved = M3U8.resolveSegmentUri(relative, url)
-                fetchPlaylistBody(resolved).map(_ => resolved)
+                log.debug("[stream:hls] master playlist variant={}", resolved)
+                resolveMediaPlaylistUrl(resolved, isClosed)
               case None => Future.successful(url)
+            }
+          } else {
+            val playlist = M3U8.parse(body)
+            if (playlist.segments.nonEmpty) {
+              Future.successful(url)
+            } else {
+              val m3u8Line = lines.find(line => !line.startsWith("#") && line.contains(".m3u8"))
+              m3u8Line match {
+                case Some(relative) =>
+                  val resolved = M3U8.resolveSegmentUri(relative, url)
+                  fetchPlaylistBody(resolved, isClosed).map(_ => resolved)
+                case None => Future.successful(url)
+              }
             }
           }
         }
@@ -213,128 +263,153 @@ object HlsBackend extends StreamBackend {
       , state.lastTargetDuration
       , defaultPollSec
       )
-    def step(state: PollState): WithMaterializer[Future[Option[(PollState, Seq[SegmentInfo])]]] = {
-      val doFetch: () => Future[Option[(PollState, Seq[SegmentInfo])]] = () => {
-        val pollStart = StopWatch.Marker.now
-        fetchPlaylistWithState(state)
-          .andThen { case _ =>
-            metricsCollector.foreach(_.onPlaylistPolled(pollStart.elapsed))
-          }
-          .map { case (fetchedState, bodyOpt) =>
-            bodyOpt match {
-              case None =>
-                log.debug("[stream:hls] playlist not-modified label={} lastSeq={}", label, fetchedState.lastSeq)
-                HlsPlaylistPoller.onPlaylistNotModified(fetchedState)
-              case Some(body) =>
-                val playlist = M3U8.parse(body)
-                log.debug(
-                  "[stream:hls] playlist label={} version={} target={} mediaSequence={} segments={} pollDelayMs={}"
-                , label
-                , playlist.version.map(_.toString).getOrElse("unknown")
-                , playlist.targetDuration
-                , playlist.mediaSequence
-                , playlist.segments.size
-                , pollIntervalMsFromState(fetchedState)
-                )
-                HlsPlaylistPoller.onPlaylist(
-                  fetchedState
-                , playlist
-                , defaultPollSec
-                )
+    def step(
+      state: PollState
+    , isClosed: () => Boolean
+    ): WithMaterializer[Future[Option[(PollState, Seq[SegmentInfo])]]] = {
+      val doFetch: () => Future[Option[(PollState, Seq[SegmentInfo])]] = () =>
+        if (isClosed()) {
+          Future.successful(None)
+        } else {
+          val pollStart = StopWatch.Marker.now
+          fetchPlaylistWithState(state, isClosed)
+            .andThen { case _ =>
+              if (!isClosed()) {
+                metricsCollector.foreach(_.onPlaylistPolled(pollStart.elapsed))
+              }
             }
-          }
-          .recover { case ex =>
-            val outcome = HlsPlaylistPoller.onFetchError(state, hlsConfig.pollFailuresMax, ex)
-            outcome match {
-              case HlsPlaylistPoller.Emit(_, _) =>
-                log.warn("[stream:hls] poll failed retrying label={} error={}", label, ex.getMessage)
-              case HlsPlaylistPoller.Fail(_) =>
-                log.warn("[stream:hls] poll failed label={} error={}", label, ex.getMessage)
-            }
-            outcome
-          }
-          .flatMap { rawOutcome =>
-            HlsPlaylistPoller.resolveStallOutcome(
-              rawOutcome
-            , () => checkSessionAlive()
-            , state
-            , hlsConfig.pollFailuresMax
-            , hlsConfig.maxStallSec
-            , onProbe = reason =>
-                log.info(
-                  "[stream:hls] playlist stalled, probing session liveness label={} reason={} stallPolls={} lastSeq={}"
-                , label
-                , reason.label
-                , state.stallPolls + 1
-                , state.lastSeq
-                )
-            )
-          }
-          .flatMap { outcome =>
-            outcome match {
-              case HlsPlaylistPoller.Fail(err) =>
-                log.warn("[stream:hls] retune label={} reason={}", label, err.getMessage)
-                Future.failed(err)
-              case HlsPlaylistPoller.Emit(next, segments) =>
-                if (next.stallPolls > state.stallPolls) {
-                  metricsCollector.foreach(_.onStallPoll())
-                }
-                if (state.lastSeq == 0 && next.lastSeq > 0 && segments.isEmpty) {
-                  log.info(
-                    "[stream:hls] suppressing stale retune segments label={} throughSeq={}"
-                  , label
-                  , next.lastSeq - 1
-                  )
-                }
-                if (next.fetchFailures > state.fetchFailures && segments.isEmpty) {
-                  log.info(
-                    "[stream:hls] playlist fetch retry ({}/{}) label={}"
-                  , next.fetchFailures
-                  , hlsConfig.pollFailuresMax
-                  , label
-                  )
-                }
-                segments.headOption.foreach { head =>
-                  if (state.stallPolls >= HlsPlaylistPoller.sessionProbeMinPolls) {
-                    log.info(
-                      "[stream:hls] playlist resumed after stall label={} stallPolls={} seq={}"
+            .map { case (fetchedState, bodyOpt) =>
+              if (isClosed()) {
+                HlsPlaylistPoller.Emit(fetchedState, Seq.empty)
+              } else {
+                bodyOpt match {
+                  case None =>
+                    log.debug("[stream:hls] playlist not-modified label={} lastSeq={}", label, fetchedState.lastSeq)
+                    HlsPlaylistPoller.onPlaylistNotModified(fetchedState)
+                  case Some(body) =>
+                    val playlist = M3U8.parse(body)
+                    log.debug(
+                      "[stream:hls] playlist label={} version={} target={} mediaSequence={} segments={} pollDelayMs={}"
                     , label
-                    , state.stallPolls
-                    , head.sequence
+                    , playlist.version.map(_.toString).getOrElse("unknown")
+                    , playlist.targetDuration
+                    , playlist.mediaSequence
+                    , playlist.segments.size
+                    , pollIntervalMsFromState(fetchedState)
                     )
-                  }
-                  if (state.lastSeq > 0 && head.sequence > state.lastSeq) {
-                    val gap = head.sequence - state.lastSeq
-                    metricsCollector.foreach(_.onSequenceGap(gap))
-                    log.warn(
-                      "[stream:hls] sequence gap detected label={} expected={} received={} gap={}"
+                    HlsPlaylistPoller.onPlaylist(
+                      fetchedState
+                    , playlist
+                    , defaultPollSec
+                    )
+                }
+              }
+            }
+            .recover { case ex =>
+              if (isClosed()) {
+                HlsPlaylistPoller.Emit(state, Seq.empty)
+              } else {
+                val outcome = HlsPlaylistPoller.onFetchError(state, hlsConfig.pollFailuresMax, ex)
+                outcome match {
+                  case HlsPlaylistPoller.Emit(_, _) =>
+                    log.warn("[stream:hls] poll failed retrying label={} error={}", label, ex.getMessage)
+                  case HlsPlaylistPoller.Fail(_) =>
+                    log.warn("[stream:hls] poll failed label={} error={}", label, ex.getMessage)
+                }
+                outcome
+              }
+            }
+            .flatMap { rawOutcome =>
+              if (isClosed()) {
+                Future.successful(HlsPlaylistPoller.Emit(state, Seq.empty))
+              } else {
+                HlsPlaylistPoller.resolveStallOutcome(
+                  rawOutcome
+                , () => if (isClosed()) Future.successful(true) else checkSessionAlive()
+                , state
+                , hlsConfig.pollFailuresMax
+                , hlsConfig.maxStallSec
+                , onProbe = reason =>
+                    log.info(
+                      "[stream:hls] playlist stalled, probing session liveness label={} reason={} stallPolls={} lastSeq={}"
                     , label
+                    , reason.label
+                    , state.stallPolls + 1
                     , state.lastSeq
-                    , head.sequence
-                    , gap
                     )
-                  }
-                  if (!state.loggedFirstSegment) {
-                    val lastSeq = segments.lastOption.map(_.sequence).getOrElse(head.sequence)
-                    val rangeDesc = HlsSegmentFetch.safeByteRange(head.byteRange).map { case (o, l) => s" range=$o-${o + l - 1}" }.getOrElse("")
-                    log.info(
-                      "[stream:hls] emit label={} count={} firstSeq={} lastSeq={} firstUrl={}{}"
-                    , label
-                    , segments.size
-                    , head.sequence
-                    , lastSeq
-                    , LogConfig.truncate(head.url)
-                    , rangeDesc
-                    )
-                  }
-                }
-                Future.successful(Some((next, segments)))
+                )
+              }
             }
-          }
-      }
-      val scheduler: pekko.actor.Scheduler = system.classicSystem.scheduler
+            .flatMap { outcome =>
+              if (isClosed()) {
+                Future.successful(None)
+              } else {
+                outcome match {
+                  case HlsPlaylistPoller.Fail(err) =>
+                    log.warn("[stream:hls] retune label={} reason={}", label, err.getMessage)
+                    Future.failed(err)
+                  case HlsPlaylistPoller.Emit(next, segments) =>
+                    if (next.stallPolls > state.stallPolls) {
+                      metricsCollector.foreach(_.onStallPoll())
+                    }
+                    if (state.lastSeq == 0 && next.lastSeq > 0 && segments.isEmpty) {
+                      log.info(
+                        "[stream:hls] suppressing stale retune segments label={} throughSeq={}"
+                      , label
+                      , next.lastSeq - 1
+                      )
+                    }
+                    if (next.fetchFailures > state.fetchFailures && segments.isEmpty) {
+                      log.info(
+                        "[stream:hls] playlist fetch retry ({}/{}) label={}"
+                      , next.fetchFailures
+                      , hlsConfig.pollFailuresMax
+                      , label
+                      )
+                    }
+                    segments.headOption.foreach { head =>
+                      if (state.stallPolls >= HlsPlaylistPoller.sessionProbeMinPolls) {
+                        log.info(
+                          "[stream:hls] playlist resumed after stall label={} stallPolls={} seq={}"
+                        , label
+                        , state.stallPolls
+                        , head.sequence
+                        )
+                      }
+                      if (state.lastSeq > 0 && head.sequence > state.lastSeq) {
+                        val gap = head.sequence - state.lastSeq
+                        metricsCollector.foreach(_.onSequenceGap(gap))
+                        log.warn(
+                          "[stream:hls] sequence gap detected label={} expected={} received={} gap={}"
+                        , label
+                        , state.lastSeq
+                        , head.sequence
+                        , gap
+                        )
+                      }
+                      if (!state.loggedFirstSegment) {
+                        val lastSeq = segments.lastOption.map(_.sequence).getOrElse(head.sequence)
+                        val rangeDesc = HlsSegmentFetch.safeByteRange(head.byteRange).map { case (o, l) => s" range=$o-${o + l - 1}" }.getOrElse("")
+                        log.info(
+                          "[stream:hls] emit label={} count={} firstSeq={} lastSeq={} firstUrl={}{}"
+                        , label
+                        , segments.size
+                        , head.sequence
+                        , lastSeq
+                        , LogConfig.truncate(head.url)
+                        , rangeDesc
+                        )
+                      }
+                    }
+                    Future.successful(Some((next, segments)))
+                }
+              }
+            }
+        }
       val delayMs = pollIntervalMsFromState(state)
-      if (delayMs <= 0L) {
+      if (isClosed()) {
+        Future.successful(None)
+      } else if (delayMs <= 0L) {
         doFetch()
       } else {
         val delay = delayMs.millis
@@ -346,15 +421,17 @@ object HlsBackend extends StreamBackend {
       val lastArrivalNanos = new java.util.concurrent.atomic.AtomicLong(System.nanoTime())
       val queuedSegments = new java.util.concurrent.atomic.AtomicInteger(0)
       val emittedSegments = new java.util.concurrent.atomic.AtomicLong(0L)
+      val streamClosed = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val isClosed: () => Boolean = () => streamClosed.get()
       heartbeatTask = Some(
         system.classicSystem.scheduler.scheduleWithFixedDelay(heartbeatSec.seconds, heartbeatSec.seconds) { () =>
           log.debug("[stream:hls] heartbeat label={} lastSeq={} bytes={}", label, lastSeqOut.get(), bytesOut.get())
         }(using ec)
       )
       Source.futureSource(
-        resolveMediaPlaylistUrl(playlistUrl).map { url =>
+        resolveMediaPlaylistUrl(playlistUrl, isClosed).map { url =>
           log.debug("[stream:hls] resolved media playlist label={} url={}", label, url)
-          Source.unfoldAsync(HlsPlaylistPoller.initial(url, initialSeq, liveEdgeCount, initialEmittedKeys))(s => step(s))
+          Source.unfoldAsync(HlsPlaylistPoller.initial(url, initialSeq, liveEdgeCount, initialEmittedKeys))(s => step(s, isClosed))
             .mapConcat(identity)
             .map { seg =>
               val _ = queuedSegments.incrementAndGet()
@@ -438,9 +515,11 @@ object HlsBackend extends StreamBackend {
       ).watchTermination { (_, done) =>
         done.onComplete {
           case Success(_) =>
+            streamClosed.set(true)
             heartbeatTask.foreach(_.cancel())
             log.info("[stream:hls] complete label={}", label)
           case Failure(ex) =>
+            streamClosed.set(true)
             heartbeatTask.foreach(_.cancel())
             log.warn("[stream:hls] failed label={}", label, ex)
         }

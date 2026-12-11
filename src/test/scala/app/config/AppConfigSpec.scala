@@ -220,6 +220,7 @@ class AppConfigSpec extends AnyFlatSpec with Matchers {
       "STREAM_GOP_REPLAY_MAX_SEC" -> "6.25"
     )).config
     val _ = overridden.stream.hls.paceSegments shouldBe true
+    val _ = overridden.stream.hls.playlistTimeoutSec shouldBe 8
     val _ = overridden.stream.hls.paceRatio shouldBe 0.75
     val _ = overridden.stream.hls.paceTickMs shouldBe 40
     val _ = overridden.stream.hls.initialBurstSegments shouldBe 4
@@ -284,5 +285,14 @@ class AppConfigSpec extends AnyFlatSpec with Matchers {
     val _ = killSwitch.stream.gopReplayEnabled shouldBe false
     val _ = killSwitch.stream.gopReplayMaxMb shouldBe 0
     killSwitch.stream.gopReplayMaxSec shouldBe 0.0
+  }
+
+  it should "parse and clamp STREAM_HLS_PLAYLIST_TIMEOUT_SEC" in {
+    val _ = AppConfig.load(Map.empty).config.stream.hls.playlistTimeoutSec shouldBe 8
+    val _ = AppConfig.load(Map("STREAM_HLS_PLAYLIST_TIMEOUT_SEC" -> "12")).config.stream.hls.playlistTimeoutSec shouldBe 12
+    val _ = AppConfig.load(Map("STREAM_HLS_PLAYLIST_TIMEOUT_SEC" -> "0")).config.stream.hls.playlistTimeoutSec shouldBe 1
+    val _ = AppConfig.load(Map("STREAM_HLS_PLAYLIST_TIMEOUT_SEC" -> "-5")).config.stream.hls.playlistTimeoutSec shouldBe 1
+    val _ = AppConfig.load(Map("STREAM_HLS_PLAYLIST_TIMEOUT_SEC" -> "120")).config.stream.hls.playlistTimeoutSec shouldBe 60
+    AppConfig.load(Map("STREAM_HLS_PLAYLIST_TIMEOUT_SEC" -> "bad")).config.stream.hls.playlistTimeoutSec shouldBe 8
   }
 }

@@ -211,6 +211,7 @@ MPEG-TS null-packet keepalive and slate video generation (in `ResilientHlsSource
 | `STREAM_HLS_HEARTBEAT_SEC` | `60` | Interval for HLS stream heartbeat DEBUG logs |
 | `STREAM_HLS_POLL_FAILURES_MAX` | `4` | Consecutive playlist fetch or keepalive probe failures before retune |
 | `STREAM_HLS_MAX_STALL_SEC` | `60` | Maximum seconds an unchanged HLS playlist may stall before triggering cold retune (`<= 0` disables cap) |
+| `STREAM_HLS_PLAYLIST_TIMEOUT_SEC` | `8` | Bounded per-request HTTP timeout in seconds for HLS playlist fetches (clamped `1–60`); fails fast on hung Tablo sockets and discards late responses |
 | `STREAM_HLS_PACE_SEGMENTS` | `true` | Enable adaptive live-edge intra-segment HLS pacing (`HlsSegmentPacer`); `false` disables pacing |
 | `STREAM_HLS_PACE_RATIO` | `0.88` | Fraction of `#EXTINF` segment duration over which live-edge segments drain (clamped `0.50–0.98`; `NaN`/`Infinite` fall back to `0.88`) |
 | `STREAM_HLS_PACE_TICK_MS` | `25` | Tick interval in ms for 188-byte TS-aligned paced slice emission (clamped `10–100`) |
