@@ -145,7 +145,7 @@ object HlsSegmentPacer {
               math.max(1, math.min(wholePackets.toLong, (wholePackets.toLong + remainingTicks - 1L) / remainingTicks).toInt)
             val sliceBytes = packetsToSend * PacketSize
             val slice = buffer.take(sliceBytes)
-            buffer = buffer.drop(sliceBytes).compact
+            buffer = buffer.drop(sliceBytes)
             if (!recordedMetric) {
               recordedMetric = true
               onSegmentPaced()

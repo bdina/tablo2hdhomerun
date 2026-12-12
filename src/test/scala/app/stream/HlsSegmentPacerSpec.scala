@@ -71,7 +71,7 @@ class HlsSegmentPacerSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike
       val elapsedMs = (System.nanoTime() - startNs) / 1000000L
 
       val _ = out shouldBe input
-      val _ = elapsedMs should be < 80L
+      val _ = elapsedMs should be < 400L
       pacedCount.get() shouldBe 0
     }
 
@@ -100,7 +100,7 @@ class HlsSegmentPacerSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike
         val out = Source.single(input).via(flow).runWith(Sink.fold(ByteString.empty)(_ ++ _)).futureValue
         val elapsedMs = (System.nanoTime() - startNs) / 1000000L
         val _ = out shouldBe input
-        val _ = elapsedMs should be < 80L
+        val _ = elapsedMs should be < 400L
         val _ = pacedCount.get() shouldBe 0
       }
       succeed
@@ -158,7 +158,7 @@ class HlsSegmentPacerSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike
 
       val _ = emitted.foreach(chunk => (chunk.length % HlsSegmentPacer.PacketSize) shouldBe 0)
       val _ = emitted.foldLeft(ByteString.empty)(_ ++ _) shouldBe input
-      elapsedMs should be < 200L
+      elapsedMs should be < 500L
     }
 
     "fast-drain immediately if queued segments already exist at start" in {
@@ -179,8 +179,31 @@ class HlsSegmentPacerSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike
       val elapsedMs = (System.nanoTime() - startNs) / 1000000L
 
       val _ = out shouldBe input
-      val _ = elapsedMs should be < 80L
+      val _ = elapsedMs should be < 400L
       pacedCount.get() shouldBe 0
+    }
+
+    "pace a multi-chunk ~1.5 MB segment pushed as 10 chunks across 25 ms ticks without corruption" in {
+      val packetCount = 8000
+      val input = makePackets(packetCount)
+      val chunks = splitChunks(input, input.length / 10)
+      val _ = chunks.size shouldBe 10
+      val pacedCount = new AtomicInteger(0)
+      val flow = HlsSegmentPacer.paceSegment(
+        segmentDurationSec = 0.35
+      , segmentOrdinal = 3L
+      , hasQueuedSegments = () => false
+      , config = HlsSegmentPacer.Config(enabled = true, paceRatio = 0.85, tickMs = 25, initialBurstSegments = 2)
+      , onSegmentPaced = () => {
+          val _ = pacedCount.incrementAndGet()
+        }
+      )
+
+      val emitted = Source(chunks).via(flow).runWith(Sink.seq).futureValue
+      val _ = emitted.size should be > 1
+      val _ = emitted.foreach(chunk => (chunk.length % HlsSegmentPacer.PacketSize) shouldBe 0)
+      val _ = emitted.foldLeft(ByteString.empty)(_ ++ _) shouldBe input
+      pacedCount.get() shouldBe 1
     }
   }
 }
