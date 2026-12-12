@@ -69,6 +69,7 @@ final case class HlsStreamConfig(
 , recoveryLiveEdgeSegments: Int = 3
 , maxStallSec: Int = 60
 , playlistTimeoutSec: Int = 8
+, segmentTimeoutSec: Int = 12
 , paceSegments: Boolean = true
 , paceRatio: Double = 0.88
 , paceTickMs: Int = 25
@@ -162,6 +163,7 @@ object AppConfig {
     , recoveryLiveEdgeSegments = getInt(get, "STREAM_RECOVERY_LIVE_EDGE_SEGMENTS", 3)
     , maxStallSec = getInt(get, "STREAM_HLS_MAX_STALL_SEC", 60)
     , playlistTimeoutSec = clampInt(getInt(get, "STREAM_HLS_PLAYLIST_TIMEOUT_SEC", 8), 1, 60)
+    , segmentTimeoutSec = clampInt(getInt(get, "STREAM_HLS_SEGMENT_TIMEOUT_SEC", 12), 2, 60)
     , paceSegments = getBoolTrue(get, "STREAM_HLS_PACE_SEGMENTS", true)
     , paceRatio = clampDouble(getDouble(get, "STREAM_HLS_PACE_RATIO", 0.88), 0.50, 0.98, 0.88)
     , paceTickMs = clampInt(getInt(get, "STREAM_HLS_PACE_TICK_MS", 25), 10, 100)

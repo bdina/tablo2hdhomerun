@@ -38,7 +38,7 @@ import DefaultJsonProtocol._
 import app.{AppContext, Tablo2HDHomeRun}
 import app.config.TabloAuthEnv
 import app.metrics.ServiceMetrics
-import app.stream.{HlsError, HlsPlaylistPoller, MpegTsSync, RecentGopBuffer, StreamBackend}
+import app.stream.{HlsBackend, HlsError, HlsPlaylistPoller, MpegTsSync, RecentGopBuffer, StreamBackend}
 import app.sys.{LogConfig, SafeJson}
 import com.scalarometer.statistics.StopWatch
 
@@ -2052,6 +2052,25 @@ object Tablo4thGen {
       }
     }
 
+    private[tuner] def createGopBuffer(streamCfg: Option[app.config.StreamConfig]): Option[RecentGopBuffer] = {
+      val enabled = streamCfg.forall(_.gopReplayEnabled)
+      val maxMb = streamCfg.map(_.gopReplayMaxMb).getOrElse(8)
+      val maxSec = streamCfg.map(_.gopReplayMaxSec).getOrElse(4.5)
+      if (enabled && maxMb > 0 && !maxSec.isNaN && !maxSec.isInfinite && maxSec > 0.0) {
+        val maxBytes = (maxMb.toLong * 1024L * 1024L).min(Int.MaxValue.toLong).toInt
+        val maxDurationTicks = (maxSec * 90000.0).toLong
+        Some(
+          new RecentGopBuffer(
+            maxGops = 2
+          , maxBytes = maxBytes
+          , maxDurationTicks = maxDurationTicks
+          )
+        )
+      } else {
+        None
+      }
+    }
+
     object SessionRunner {
       def start(
         channelId: String
@@ -2076,6 +2095,7 @@ object Tablo4thGen {
       ): WithSystem[() => Unit] = {
         val system = summon[ActorSystem[?]]
         given ec: scala.concurrent.ExecutionContext = system.executionContext
+        val mat = pekko.stream.SystemMaterializer(system).materializer
         val HttpCtx = Http()
         val scheduler = system.classicSystem.scheduler
         val leaseId = java.util.UUID.randomUUID.toString.take(8)
@@ -2185,13 +2205,20 @@ object Tablo4thGen {
           path: String
         , method: HttpMethod
         , fallbackToken: Option[String]
+        , isClosed: () => Boolean
         ): Future[WatchSession.Session] = {
           val uri = authContext.deviceUrl.withPath(Uri.Path(path)).withQuery(Uri.Query("lh" -> "1"))
           val headers = Hmac.signedHeaders(method.value, path, None, authContext)
           val request = HttpRequest(method = method, uri = uri, headers = headers.toList)
-          HttpCtx.singleRequest(request).flatMap { response =>
+          val timeout = Option(AppContext.config).map(_.stream.hls.playlistTimeoutSec).getOrElse(8).seconds
+          HlsBackend.executeWithTimeout(
+            HttpCtx.singleRequest(request)
+          , timeout
+          , scheduler
+          , isClosed = isClosed
+          ) { (response, remaining) =>
             if (response.status.isSuccess()) {
-              Unmarshal(response.entity).to[String].flatMap { body =>
+              response.entity.toStrict(remaining).map(_.data.utf8String).flatMap { body =>
                 parseSessionResponse(body, fallbackToken) match {
                   case session: WatchSession.Session    => Future.successful(session)
                   case err: FourthGenError.NoVideoData => Future.failed(FourthGenError.SessionFailed(err.getMessage))
@@ -2207,14 +2234,17 @@ object Tablo4thGen {
                 )
               )
             }
-          }
+          }(using ec, mat)
         }
 
-        def keepaliveSession(session: WatchSession.Session): Future[WatchSession.Session] =
+        def keepaliveSession(
+          session: WatchSession.Session
+        , isClosed: () => Boolean
+        ): Future[WatchSession.Session] =
           session.token match {
             case Some(token) =>
               log.debug("[channel] keepalive POST {} leaseId={}", WatchSession.keepalivePath(token), leaseId)
-              requestSession(WatchSession.keepalivePath(token), HttpMethods.POST, Some(token))
+              requestSession(WatchSession.keepalivePath(token), HttpMethods.POST, Some(token), isClosed)
             case None =>
               Future.failed(FourthGenError.SessionTokenMissing)
           }
@@ -2290,6 +2320,8 @@ object Tablo4thGen {
           val leaseStopped = new AtomicBoolean(false)
           val tornDown = new AtomicBoolean(false)
           var keepaliveMissingLogged = false
+          val streamCfg = Option(AppContext.config).map(_.stream)
+          val gopBufferOpt: Option[RecentGopBuffer] = createGopBuffer(streamCfg)
 
           def cancelKeepalive(): Unit = {
             leaseStopped.set(true)
@@ -2326,7 +2358,7 @@ object Tablo4thGen {
             else {
               val previous = currentSession.get()
               val probeStart = StopWatch.Marker.now
-              keepaliveSession(previous).transformWith { result =>
+              keepaliveSession(previous, () => cancelled.get() || leaseStopped.get()).transformWith { result =>
                 serviceMetrics.recordKeepaliveProbeMs(probeStart.elapsed)
                 if (leaseStopped.get()) Future.successful(false)
                 else {
@@ -2348,6 +2380,7 @@ object Tablo4thGen {
                         log.info("[channel] playlist url changed channel={} leaseId={}, restarting hls", channelDisplay, leaseId)
                         playlistRollover.set(true)
                         lastSeqRef.set(0)
+                        gopBufferOpt.foreach(_.clear())
                         streamKillSwitch.get().foreach(_.shutdown())
                       }
                       Future.successful(true)
@@ -2393,25 +2426,6 @@ object Tablo4thGen {
           val attemptCount = new java.util.concurrent.atomic.AtomicInteger(0)
           val inRecovery = new AtomicBoolean(false)
           val isFrozen = new AtomicBoolean(false)
-          val streamCfg = Option(AppContext.config).map(_.stream)
-          val gopBufferOpt: Option[RecentGopBuffer] = {
-            val enabled = streamCfg.forall(_.gopReplayEnabled)
-            val maxMb = streamCfg.map(_.gopReplayMaxMb).getOrElse(8)
-            val maxSec = streamCfg.map(_.gopReplayMaxSec).getOrElse(4.5)
-            if (enabled && maxMb > 0 && !maxSec.isNaN && !maxSec.isInfinite && maxSec > 0.0) {
-              val clampedMaxMb = math.min(64, maxMb)
-              val clampedMaxTicks = math.min(5400000L, (maxSec * 90000.0).toLong)
-              Some(
-                new RecentGopBuffer(
-                  maxGops = 2
-                , maxBytes = clampedMaxMb * 1024 * 1024
-                , maxDurationTicks = clampedMaxTicks
-                )
-              )
-            } else {
-              None
-            }
-          }
 
           def streamFactory(): Source[ByteString, ?] = {
             val attempt = attemptCount.incrementAndGet()

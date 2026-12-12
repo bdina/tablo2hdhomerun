@@ -295,4 +295,14 @@ class AppConfigSpec extends AnyFlatSpec with Matchers {
     val _ = AppConfig.load(Map("STREAM_HLS_PLAYLIST_TIMEOUT_SEC" -> "120")).config.stream.hls.playlistTimeoutSec shouldBe 60
     AppConfig.load(Map("STREAM_HLS_PLAYLIST_TIMEOUT_SEC" -> "bad")).config.stream.hls.playlistTimeoutSec shouldBe 8
   }
+
+  it should "parse and clamp STREAM_HLS_SEGMENT_TIMEOUT_SEC" in {
+    val _ = AppConfig.load(Map.empty).config.stream.hls.segmentTimeoutSec shouldBe 12
+    val _ = AppConfig.load(Map("STREAM_HLS_SEGMENT_TIMEOUT_SEC" -> "20")).config.stream.hls.segmentTimeoutSec shouldBe 20
+    val _ = AppConfig.load(Map("STREAM_HLS_SEGMENT_TIMEOUT_SEC" -> "0")).config.stream.hls.segmentTimeoutSec shouldBe 2
+    val _ = AppConfig.load(Map("STREAM_HLS_SEGMENT_TIMEOUT_SEC" -> "-5")).config.stream.hls.segmentTimeoutSec shouldBe 2
+    val _ = AppConfig.load(Map("STREAM_HLS_SEGMENT_TIMEOUT_SEC" -> "1")).config.stream.hls.segmentTimeoutSec shouldBe 2
+    val _ = AppConfig.load(Map("STREAM_HLS_SEGMENT_TIMEOUT_SEC" -> "180")).config.stream.hls.segmentTimeoutSec shouldBe 60
+    AppConfig.load(Map("STREAM_HLS_SEGMENT_TIMEOUT_SEC" -> "bad")).config.stream.hls.segmentTimeoutSec shouldBe 12
+  }
 }

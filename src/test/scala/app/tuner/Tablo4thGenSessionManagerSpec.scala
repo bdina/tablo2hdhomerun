@@ -1040,4 +1040,43 @@ class Tablo4thGenSessionManagerSpec extends ScalaTestWithActorTestKit with AnyWo
       testKit.stop(mgr)
     }
   }
+
+  "Tablo4thGen.Channel.createGopBuffer" should {
+    val defaultStreamCfg = app.config.AppConfig.load(Map.empty).config.stream
+
+    "return Some with 8 MiB and 405,000 ticks for default StreamConfig" in {
+      val buf = Tablo4thGen.Channel.createGopBuffer(Some(defaultStreamCfg))
+        .getOrElse(fail("expected RecentGopBuffer for default config"))
+      val _ = buf.maxBytes shouldBe (8 * 1024 * 1024)
+      buf.maxDurationTicks shouldBe 405000L
+    }
+
+    "return Some with 8 MiB and 405,000 ticks when StreamConfig is None" in {
+      val buf = Tablo4thGen.Channel.createGopBuffer(None)
+        .getOrElse(fail("expected RecentGopBuffer for None config"))
+      val _ = buf.maxBytes shouldBe (8 * 1024 * 1024)
+      buf.maxDurationTicks shouldBe 405000L
+    }
+
+    "return None when gopReplayEnabled is false" in {
+      val cfg = defaultStreamCfg.copy(gopReplayEnabled = false)
+      Tablo4thGen.Channel.createGopBuffer(Some(cfg)) shouldBe None
+    }
+
+    "return None when gopReplayMaxMb is 0" in {
+      val cfg = defaultStreamCfg.copy(gopReplayMaxMb = 0)
+      Tablo4thGen.Channel.createGopBuffer(Some(cfg)) shouldBe None
+    }
+
+    "return None when gopReplayMaxSec is 0.0" in {
+      val cfg = defaultStreamCfg.copy(gopReplayMaxSec = 0.0)
+      Tablo4thGen.Channel.createGopBuffer(Some(cfg)) shouldBe None
+    }
+
+    "return None when gopReplayMaxSec is NaN or Infinity" in {
+      val _ = Tablo4thGen.Channel.createGopBuffer(Some(defaultStreamCfg.copy(gopReplayMaxSec = Double.NaN))) shouldBe None
+      val _ = Tablo4thGen.Channel.createGopBuffer(Some(defaultStreamCfg.copy(gopReplayMaxSec = Double.PositiveInfinity))) shouldBe None
+      Tablo4thGen.Channel.createGopBuffer(Some(defaultStreamCfg.copy(gopReplayMaxSec = Double.NegativeInfinity))) shouldBe None
+    }
+  }
 }

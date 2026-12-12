@@ -41,46 +41,56 @@ object HlsBackend extends StreamBackend {
       case HlsPlaylistPoller.Fail(err) => Future.failed(err)
     }
 
-  private[stream] def executeWithTimeout[A](
+  private[app] def executeWithTimeout[A](
     requestFuture: => Future[HttpResponse]
   , timeout: FiniteDuration
   , scheduler: pekko.actor.Scheduler
   , isClosed: () => Boolean = () => false
+  , onTimeoutError: Long => HlsError = HlsError.PlaylistTimeout.apply
   )(
     handleResponse: (HttpResponse, FiniteDuration) => Future[A]
-  )(using ec: scala.concurrent.ExecutionContext, mat: pekko.stream.Materializer): Future[A] = {
-    val safeTimeout = if (timeout.toMillis > 0L) timeout else 1.second
-    val deadlineNanos = System.nanoTime() + safeTimeout.toNanos
-    val promise = scala.concurrent.Promise[A]()
-    val timedOut = new java.util.concurrent.atomic.AtomicBoolean(false)
-    val timeoutTask = scheduler.scheduleOnce(safeTimeout) {
-      if (timedOut.compareAndSet(false, true)) {
-        val _ = promise.tryFailure(HlsError.PlaylistTimeout(safeTimeout.toMillis))
-      }
-    }(using ec)
-
-    requestFuture.onComplete {
-      case Success(response) =>
-        if (timedOut.get() || isClosed() || promise.isCompleted) {
-          val _ = timeoutTask.cancel()
-          val _ = response.entity.discardBytes()
-          if (isClosed()) {
-            val _ = promise.tryFailure(HlsError.PlaylistTimeout(safeTimeout.toMillis))
-          }
-        } else {
-          val remaining = math.max(1L, deadlineNanos - System.nanoTime()).nanos
-          handleResponse(response, remaining).onComplete { result =>
-            val _ = timeoutTask.cancel()
-            val _ = promise.tryComplete(result)
-          }(using ec)
+  )(using ec: scala.concurrent.ExecutionContext, mat: pekko.stream.Materializer): Future[A] =
+    if (isClosed()) {
+      Future.failed(HlsError.SessionEnded)
+    } else {
+      val safeTimeout = if (timeout.toMillis > 0L) timeout else 1.second
+      val deadlineNanos = System.nanoTime() + safeTimeout.toNanos
+      val promise = scala.concurrent.Promise[A]()
+      val timedOut = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val timeoutTask = scheduler.scheduleOnce(safeTimeout) {
+        if (timedOut.compareAndSet(false, true)) {
+          val _ = promise.tryFailure(onTimeoutError(safeTimeout.toMillis))
         }
-      case Failure(ex) =>
-        val _ = timeoutTask.cancel()
-        val _ = promise.tryFailure(ex)
-    }(using ec)
+      }(using ec)
 
-    promise.future
-  }
+      requestFuture.onComplete {
+        case Success(response) =>
+          if (timedOut.get() || isClosed() || promise.isCompleted) {
+            val _ = timeoutTask.cancel()
+            val _ = response.entity.discardBytes()
+            if (isClosed()) {
+              val _ = promise.tryFailure(HlsError.SessionEnded)
+            }
+          } else {
+            val remaining = math.max(1L, deadlineNanos - System.nanoTime()).nanos
+            handleResponse(response, remaining).onComplete {
+              case Failure(_: java.util.concurrent.TimeoutException) =>
+                val _ = timeoutTask.cancel()
+                if (timedOut.compareAndSet(false, true)) {
+                  val _ = promise.tryFailure(onTimeoutError(safeTimeout.toMillis))
+                }
+              case result =>
+                val _ = timeoutTask.cancel()
+                val _ = promise.tryComplete(result)
+            }(using ec)
+          }
+        case Failure(ex) =>
+          val _ = timeoutTask.cancel()
+          val _ = promise.tryFailure(ex)
+      }(using ec)
+
+      promise.future
+    }
 
   type SegmentInfo = HlsPlaylistPoller.SegmentInfo
   type PollState = HlsPlaylistPoller.PollState
@@ -100,11 +110,10 @@ object HlsBackend extends StreamBackend {
     given ec: scala.concurrent.ExecutionContext = system.executionContext
     given pekko.stream.Materializer = pekko.stream.SystemMaterializer(system).materializer
     val http = Http(system.classicSystem)
-    val bytesOut = new java.util.concurrent.atomic.AtomicLong(0L)
-    val lastSeqOut = new java.util.concurrent.atomic.AtomicInteger(initialSeq)
     val hlsConfig = AppContext.config.stream.hls
     val heartbeatSec = hlsConfig.heartbeatSec
     val playlistTimeout = math.max(1, hlsConfig.playlistTimeoutSec).seconds
+    val segmentTimeout = math.max(2, hlsConfig.segmentTimeoutSec).seconds
     val scheduler: pekko.actor.Scheduler = system.classicSystem.scheduler
     val pacerConfig = HlsSegmentPacer.Config(
       enabled = hlsConfig.paceSegments
@@ -112,7 +121,6 @@ object HlsBackend extends StreamBackend {
     , tickMs = hlsConfig.paceTickMs
     , initialBurstSegments = hlsConfig.initialBurstSegments
     )
-    var heartbeatTask: Option[org.apache.pekko.actor.Cancellable] = None
     def fetchPlaylistBody(url: String, isClosed: () => Boolean): WithMaterializer[Future[String]] =
       fetchPlaylist(url, HlsPlaylistFetch.Validators(), isClosed).flatMap {
         case Left(body) => Future.successful(body)
@@ -162,61 +170,86 @@ object HlsBackend extends StreamBackend {
         }
       }
     }
-    def fetchSegmentSource(url: String, byteRange: Option[(Long, Long)]): Source[ByteString, ?] = {
+    def fetchSegmentSource(
+      url: String
+    , byteRange: Option[(Long, Long)]
+    , isClosed: () => Boolean
+    ): Source[ByteString, ?] = {
       val maxSegmentRetries = 3
       val segmentRetryDelay = 500.millis
-      val scheduler: pekko.actor.Scheduler = system.classicSystem.scheduler
-      def retryAfter(retriesLeft: Int, message: String, nextSource: => Source[ByteString, ?]): Source[ByteString, ?] = {
-        metricsCollector.foreach(_.onSegmentRetry())
-        log.warn("[stream:hls] segment retry label={} reason={} retriesLeft={}", label, message, retriesLeft)
-        Source
-          .futureSource(after(segmentRetryDelay, scheduler)(Future.successful(nextSource)))
-          .mapMaterializedValue(_ => pekko.NotUsed)
-      }
+      def retryAfter(retriesLeft: Int, message: String, nextSource: => Source[ByteString, ?]): Source[ByteString, pekko.NotUsed] =
+        if (isClosed()) {
+          Source.empty[ByteString]
+        } else {
+          metricsCollector.foreach(_.onSegmentRetry())
+          log.warn("[stream:hls] segment retry label={} reason={} retriesLeft={}", label, message, retriesLeft)
+          Source
+            .futureSource(after(segmentRetryDelay, scheduler)(Future.successful(nextSource)))
+            .mapMaterializedValue(_ => pekko.NotUsed)
+        }
       def failSource(error: HlsError): Source[ByteString, ?] = Source.failed(error)
       def attemptFetch(retriesLeft: Int): Source[ByteString, ?] =
-        byteRange match {
-          case Some((offset, length)) if !HlsSegmentFetch.isSafeByteRange(offset, length) =>
-            log.warn("[stream:hls] skipping segment with invalid byte range label={} offset={} length={} url={}", label, offset, length, url)
-            Source.empty[ByteString]
-          case _ =>
-            val request = HlsSegmentFetch.safeByteRange(byteRange) match {
-              case Some((offset, length)) =>
-                log.debug("[stream:hls] segment range fetch label={} offset={} length={} url={}", label, offset, length, url)
-                HttpRequest(uri = url).addHeader(Range(ByteRange(offset, offset + length - 1)))
-              case None =>
-                HttpRequest(uri = url)
-            }
-            Source.futureSource(
-          http.singleRequest(request).map { response =>
-            HlsSegmentFetch.decideSegmentResponse(
-              response.status
-            , response.headers
-            , byteRange
-            , retriesLeft
-            ) match {
-              case HlsSegmentFetch.Accept =>
-                response.entity.dataBytes.watchTermination { (_, done) =>
-                  done.onComplete {
-                    case Success(_) => ()
-                    case Failure(_) => val _ = response.entity.discardBytes()
-                  }(using ec)
+        if (isClosed()) {
+          Source.empty[ByteString]
+        } else {
+          byteRange match {
+            case Some((offset, length)) if !HlsSegmentFetch.isSafeByteRange(offset, length) =>
+              log.warn("[stream:hls] skipping segment with invalid byte range label={} offset={} length={} url={}", label, offset, length, url)
+              Source.empty[ByteString]
+            case _ =>
+              val request = HlsSegmentFetch.safeByteRange(byteRange) match {
+                case Some((offset, length)) =>
+                  log.debug("[stream:hls] segment range fetch label={} offset={} length={} url={}", label, offset, length, url)
+                  HttpRequest(uri = url).addHeader(Range(ByteRange(offset, offset + length - 1)))
+                case None =>
+                  HttpRequest(uri = url)
+              }
+              Source.futureSource(
+                executeWithTimeout(http.singleRequest(request), segmentTimeout, scheduler, isClosed, HlsError.SegmentTimeout.apply) { (response, _) =>
+                  Future.successful {
+                    HlsSegmentFetch.decideSegmentResponse(
+                      response.status
+                    , response.headers
+                    , byteRange
+                    , retriesLeft
+                    ) match {
+                      case HlsSegmentFetch.Accept =>
+                        val bytesSeen = new java.util.concurrent.atomic.AtomicLong(0L)
+                        response.entity.dataBytes
+                          .idleTimeout(segmentTimeout)
+                          .map { chunk =>
+                            val _ = bytesSeen.addAndGet(chunk.size.toLong)
+                            chunk
+                          }
+                          .recoverWithRetries(
+                            1
+                          , {
+                              case _ if isClosed() =>
+                                Source.empty[ByteString]
+                              case ex: java.util.concurrent.TimeoutException if retriesLeft > 0 && bytesSeen.get() == 0L && !isClosed() =>
+                                retryAfter(retriesLeft, s"segment body timeout: ${ex.getMessage}", attemptFetch(retriesLeft - 1))
+                            }
+                          )
+                      case HlsSegmentFetch.Retry(reason) if retriesLeft > 0 =>
+                        val _ = response.entity.discardBytes()
+                        retryAfter(retriesLeft, reason, attemptFetch(retriesLeft - 1))
+                      case HlsSegmentFetch.Retry(_) =>
+                        val _ = response.entity.discardBytes()
+                        failSource(HlsError.SegmentNotReady)
+                      case HlsSegmentFetch.Fail(err) =>
+                        val _ = response.entity.discardBytes()
+                        failSource(err)
+                    }
+                  }
+                }.recover {
+                  case _ if isClosed() =>
+                    Source.empty[ByteString]
+                  case ex if retriesLeft > 0 && !isClosed() =>
+                    retryAfter(retriesLeft, s"segment fetch error: ${ex.getMessage}", attemptFetch(retriesLeft - 1))
                 }
-              case HlsSegmentFetch.Retry(reason) if retriesLeft > 0 =>
-                val _ = response.entity.discardBytes()
-                retryAfter(retriesLeft, reason, attemptFetch(retriesLeft - 1))
-              case HlsSegmentFetch.Retry(_) =>
-                val _ = response.entity.discardBytes()
-                failSource(HlsError.SegmentNotReady)
-              case HlsSegmentFetch.Fail(err) =>
-                val _ = response.entity.discardBytes()
-                failSource(err)
-            }
-          }.recover { case ex if retriesLeft > 0 =>
-            retryAfter(retriesLeft, s"segment fetch error: ${ex.getMessage}", attemptFetch(retriesLeft - 1))
+              ).mapMaterializedValue(_ => pekko.NotUsed)
           }
-        ).mapMaterializedValue(_ => pekko.NotUsed)
-      }
+        }
       attemptFetch(maxSegmentRetries)
     }
     def resolveMediaPlaylistUrl(url: String, isClosed: () => Boolean): WithMaterializer[Future[String]] =
@@ -249,7 +282,8 @@ object HlsBackend extends StreamBackend {
               m3u8Line match {
                 case Some(relative) =>
                   val resolved = M3U8.resolveSegmentUri(relative, url)
-                  fetchPlaylistBody(resolved, isClosed).map(_ => resolved)
+                  if (isClosed()) Future.successful(resolved)
+                  else fetchPlaylistBody(resolved, isClosed).map(_ => resolved)
                 case None => Future.successful(url)
               }
             }
@@ -418,18 +452,18 @@ object HlsBackend extends StreamBackend {
     }
     Source.lazySource { () =>
       log.info("[stream:hls] materialized label={} playlistUrl={}", label, playlistUrl)
+      val bytesOut = new java.util.concurrent.atomic.AtomicLong(0L)
+      val lastSeqOut = new java.util.concurrent.atomic.AtomicInteger(initialSeq)
       val lastArrivalNanos = new java.util.concurrent.atomic.AtomicLong(System.nanoTime())
       val queuedSegments = new java.util.concurrent.atomic.AtomicInteger(0)
       val emittedSegments = new java.util.concurrent.atomic.AtomicLong(0L)
       val streamClosed = new java.util.concurrent.atomic.AtomicBoolean(false)
       val isClosed: () => Boolean = () => streamClosed.get()
-      heartbeatTask = Some(
-        system.classicSystem.scheduler.scheduleWithFixedDelay(heartbeatSec.seconds, heartbeatSec.seconds) { () =>
-          log.debug("[stream:hls] heartbeat label={} lastSeq={} bytes={}", label, lastSeqOut.get(), bytesOut.get())
-        }(using ec)
-      )
+      val heartbeatTask = system.classicSystem.scheduler.scheduleWithFixedDelay(heartbeatSec.seconds, heartbeatSec.seconds) { () =>
+        log.debug("[stream:hls] heartbeat label={} lastSeq={} bytes={}", label, lastSeqOut.get(), bytesOut.get())
+      }(using ec)
       Source.futureSource(
-        resolveMediaPlaylistUrl(playlistUrl, isClosed).map { url =>
+        Future.unit.flatMap(_ => resolveMediaPlaylistUrl(playlistUrl, isClosed)).map { url =>
           log.debug("[stream:hls] resolved media playlist label={} url={}", label, url)
           Source.unfoldAsync(HlsPlaylistPoller.initial(url, initialSeq, liveEdgeCount, initialEmittedKeys))(s => step(s, isClosed))
             .mapConcat(identity)
@@ -446,41 +480,50 @@ object HlsBackend extends StreamBackend {
               val gapMs = (segStartNanos - lastArrivalNanos.getAndSet(segStartNanos)) / StopWatch.NanosPerMilli
               val segBytes = new java.util.concurrent.atomic.AtomicLong(0L)
               val expectedLengthOpt = HlsSegmentFetch.safeByteRange(seg.byteRange).map(_._2)
+              val fetchUpstreamCompleted = new java.util.concurrent.atomic.AtomicBoolean(false)
+              val keyRecorded = new java.util.concurrent.atomic.AtomicBoolean(false)
+              val pacedUpstreamCompleted = new java.util.concurrent.atomic.AtomicBoolean(false)
 
-              val fetchedSource = fetchSegmentSource(seg.url, seg.byteRange)
+              val fetchedSource = fetchSegmentSource(seg.url, seg.byteRange, isClosed)
                 .map { chunk =>
                   val _ = segBytes.addAndGet(chunk.size)
                   chunk
                 }
                 .via(MpegTsSync.alignPackets)
+                .concat(Source.lazySource { () =>
+                  fetchUpstreamCompleted.set(true)
+                  Source.empty[ByteString]
+                })
                 .watchTermination { (_, done) =>
                   done.onComplete {
                     case Success(_) =>
-                      val fetchMs = segStart.elapsed
-                      val totalSegBytes = segBytes.get()
-                      log.info(
-                        "[stream:hls] segment completed label={} seq={} duration={}s bytes={} gapMs={} fetchMs={}"
-                      , label
-                      , seg.sequence
-                      , seg.duration
-                      , totalSegBytes
-                      , gapMs
-                      , fetchMs
-                      )
-                      val isShortRead = expectedLengthOpt.exists(expected => totalSegBytes < expected)
-                      expectedLengthOpt.foreach { expected =>
-                        if (totalSegBytes < expected) {
-                          log.warn(
-                            "[stream:hls] segment short read label={} seq={} expected={} received={} url={}"
-                          , label
-                          , seg.sequence
-                          , expected
-                          , totalSegBytes
-                          , LogConfig.truncate(seg.url)
-                          )
+                      if (fetchUpstreamCompleted.get() && !isClosed()) {
+                        val fetchMs = segStart.elapsed
+                        val totalSegBytes = segBytes.get()
+                        log.info(
+                          "[stream:hls] segment completed label={} seq={} duration={}s bytes={} gapMs={} fetchMs={}"
+                        , label
+                        , seg.sequence
+                        , seg.duration
+                        , totalSegBytes
+                        , gapMs
+                        , fetchMs
+                        )
+                        val isShortRead = expectedLengthOpt.exists(expected => totalSegBytes < expected)
+                        expectedLengthOpt.foreach { expected =>
+                          if (totalSegBytes < expected) {
+                            log.warn(
+                              "[stream:hls] segment short read label={} seq={} expected={} received={} url={}"
+                            , label
+                            , seg.sequence
+                            , expected
+                            , totalSegBytes
+                            , LogConfig.truncate(seg.url)
+                            )
+                          }
                         }
+                        metricsCollector.foreach(_.onSegmentCompleted(gapMs, isShortRead, fetchMs))
                       }
-                      metricsCollector.foreach(_.onSegmentCompleted(gapMs, isShortRead, fetchMs))
                     case Failure(ex) =>
                       log.warn("[stream:hls] segment fetch aborted label={} seq={} error={}", label, seg.sequence, ex.getMessage)
                   }(using ec)
@@ -498,14 +541,25 @@ object HlsBackend extends StreamBackend {
                 )
                 .map { chunk =>
                   val _ = bytesOut.addAndGet(chunk.size)
+                  if (chunk.nonEmpty && !isClosed() && keyRecorded.compareAndSet(false, true)) {
+                    onSegmentKeyCompleted(HlsPlaylistPoller.segmentKey(seg))
+                  }
                   chunk
                 }
+                .concat(Source.lazySource { () =>
+                  pacedUpstreamCompleted.set(true)
+                  Source.empty[ByteString]
+                })
                 .watchTermination { (_, done) =>
                   done.onComplete {
                     case Success(_) =>
-                      lastSeqOut.set(seg.sequence + 1)
-                      onSegmentKeyCompleted(HlsPlaylistPoller.segmentKey(seg))
-                      onSeqAdvanced(seg.sequence + 1)
+                      if (pacedUpstreamCompleted.get() && !isClosed()) {
+                        if (keyRecorded.compareAndSet(false, true)) {
+                          onSegmentKeyCompleted(HlsPlaylistPoller.segmentKey(seg))
+                        }
+                        lastSeqOut.set(seg.sequence + 1)
+                        onSeqAdvanced(seg.sequence + 1)
+                      }
                     case Failure(_) =>
                       ()
                   }(using ec)
@@ -516,13 +570,13 @@ object HlsBackend extends StreamBackend {
         done.onComplete {
           case Success(_) =>
             streamClosed.set(true)
-            heartbeatTask.foreach(_.cancel())
+            val _ = heartbeatTask.cancel()
             log.info("[stream:hls] complete label={}", label)
           case Failure(ex) =>
             streamClosed.set(true)
-            heartbeatTask.foreach(_.cancel())
+            val _ = heartbeatTask.cancel()
             log.warn("[stream:hls] failed label={}", label, ex)
-        }
+        }(using scala.concurrent.ExecutionContext.parasitic)
       }
     }
   }
