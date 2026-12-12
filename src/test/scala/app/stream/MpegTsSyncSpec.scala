@@ -3557,5 +3557,337 @@ class MpegTsSyncSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with
       val _ = (injectedPkt(3) & 0x0F) shouldBe 2
       (bareGopOut(3) & 0x0F) shouldBe 3
     }
+
+    "cacheFlow should not inject sequence header mid-PES or split GOP on PUSI=0 0xB8 continuation after PUSI=1 0xB3+quant+0xB5" in {
+      val videoPid = 0x0101
+      val pat = buildPatPacket(0x0100)
+      val pmt = buildFullPmtPacket(pmtPid = 0x0100, pcrPid = videoPid, videoPid = videoPid)
+      val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](MpegTsSync.CachedHeaders())
+      val gopBuffer = new RecentGopBuffer(maxGops = 1, maxBytes = 1024 * 1024, maxDurationTicks = 405000L)
+      val injectedCount = new java.util.concurrent.atomic.AtomicInteger(0)
+
+      val seq22 = Array[Byte](
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0xB3.toByte,
+        0x78.toByte, 0x04.toByte, 0x38.toByte, 0x12.toByte,
+        0x34.toByte, 0x56.toByte, 0x78.toByte, 0x98.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0xB5.toByte,
+        0x14.toByte, 0x82.toByte, 0x00.toByte, 0x01.toByte,
+        0x00.toByte, 0x00.toByte
+      )
+
+      def makeSeq22Packet(pts: Long, cc: Int): ByteString = {
+        val arr = buildVideoPesPacket(videoPid, pts = pts, cc = cc, isKeyframe = false).toArray
+        System.arraycopy(seq22, 0, arr, 18, seq22.length)
+        ByteString(arr)
+      }
+
+      val kfPkt1 = {
+        val arr = buildVideoPesPacket(videoPid, pts = 150000L, cc = 2, isKeyframe = false).toArray
+        arr(18) = 0x00.toByte
+        arr(19) = 0x00.toByte
+        arr(20) = 0x01.toByte
+        arr(21) = 0xB3.toByte
+        arr(22) = 0x78.toByte
+        arr(23) = 0x04.toByte
+        arr(24) = 0x38.toByte
+        arr(25) = 0x12.toByte
+        arr(26) = 0x34.toByte
+        arr(27) = 0x56.toByte
+        arr(28) = 0x78.toByte
+        arr(29) = 0x9A.toByte
+        var q = 0
+        while (q < 64) {
+          arr(30 + q) = 0x10.toByte
+          q += 1
+        }
+        System.arraycopy(seq22, 12, arr, 94, 10)
+        ByteString(arr)
+      }
+
+      val kfPkt2 = {
+        val arr = Array.fill[Byte](188)(0xFF.toByte)
+        arr(0) = 0x47.toByte
+        arr(1) = ((videoPid >> 8) & 0x1F).toByte
+        arr(2) = (videoPid & 0xFF).toByte
+        arr(3) = 0x13.toByte
+        arr(4) = 0x00.toByte
+        arr(5) = 0x00.toByte
+        arr(6) = 0x01.toByte
+        arr(7) = 0xB8.toByte
+        arr(8) = 0x00.toByte
+        arr(9) = 0x08.toByte
+        arr(10) = 0x00.toByte
+        arr(11) = 0x00.toByte
+        arr(12) = 0x00.toByte
+        arr(13) = 0x00.toByte
+        arr(14) = 0x01.toByte
+        arr(15) = 0x00.toByte
+        ByteString(arr)
+      }
+
+      val pFrame = buildVideoPesPacket(videoPid, pts = 153003L, cc = 4, isKeyframe = false, sliceRow = Some(1))
+
+      val emittedChunks = Source(List(pat ++ pmt, makeSeq22Packet(90000L, cc = 0), makeSeq22Packet(120000L, cc = 1), kfPkt1, kfPkt2, pFrame))
+        .via(
+          MpegTsSync.cacheFlow(
+            cachedHeadersRef
+          , freezeThreshold = Duration.Zero
+          , audioLossTimeout = Duration.Zero
+          , recentGopBuffer = Some(gopBuffer)
+          , onSeqHeaderInjected = () => { val _ = injectedCount.incrementAndGet() }
+          )
+        )
+        .runWith(Sink.seq)
+        .futureValue
+
+      val _ = injectedCount.get() shouldBe 0
+      val _ = cachedHeadersRef.get().lockedSeqHeader.map(_.length) shouldBe Some(22)
+      val _ = emittedChunks.size shouldBe 6
+
+      val replay = gopBuffer.replayPrefixBefore(emittedChunks(5))
+      val _ = replay.isDefined shouldBe true
+      val slice = replay.get
+      val _ = slice.gopCount shouldBe 1
+      val _ = slice.bytes shouldBe (emittedChunks(3) ++ emittedChunks(4))
+      (slice.bytes(1) & 0x40) should not be 0
+    }
+
+    "cacheFlow and RecentGopBuffer should treat H.264 multi-slice IDR across PUSI=1 and PUSI=0 chunks as a single GOP" in {
+      val videoPid = 0x0101
+      val audioPid = 0x0102
+      val pat = buildPatPacket(0x0100)
+      val pmt = buildFullPmtPacketWithAudio(
+        pmtPid = 0x0100
+      , pcrPid = videoPid
+      , videoPid = videoPid
+      , videoStreamType = 0x1B
+      , audioPid = audioPid
+      , audioStreamType = 0x0F
+      )
+      val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](MpegTsSync.CachedHeaders())
+      val gopBuffer = new RecentGopBuffer(maxGops = 2, maxBytes = 1024 * 1024, maxDurationTicks = 405000L)
+
+      val chunk1 = {
+        val arr = buildVideoPesPacket(videoPid, pts = 90000L, cc = 0, isKeyframe = false).toArray
+        arr(18) = 0x00.toByte
+        arr(19) = 0x00.toByte
+        arr(20) = 0x00.toByte
+        arr(21) = 0x01.toByte
+        arr(22) = 0x67.toByte
+        arr(23) = 0x42.toByte
+        arr(24) = 0x00.toByte
+        arr(25) = 0x1E.toByte
+        arr(26) = 0x00.toByte
+        arr(27) = 0x00.toByte
+        arr(28) = 0x00.toByte
+        arr(29) = 0x01.toByte
+        arr(30) = 0x65.toByte
+        arr(31) = 0x88.toByte
+        arr(32) = 0x84.toByte
+        ByteString(arr)
+      }
+
+      val chunk2 = {
+        val arr = Array.fill[Byte](188)(0xFF.toByte)
+        arr(0) = 0x47.toByte
+        arr(1) = ((videoPid >> 8) & 0x1F).toByte
+        arr(2) = (videoPid & 0xFF).toByte
+        arr(3) = 0x11.toByte
+        arr(4) = 0x00.toByte
+        arr(5) = 0x00.toByte
+        arr(6) = 0x00.toByte
+        arr(7) = 0x01.toByte
+        arr(8) = 0x65.toByte
+        arr(9) = 0x88.toByte
+        arr(10) = 0x84.toByte
+        ByteString(arr)
+      }
+
+      val chunk3 = {
+        val arr = buildVideoPesPacket(videoPid, pts = 93003L, cc = 2, isKeyframe = false).toArray
+        arr(18) = 0x00.toByte
+        arr(19) = 0x00.toByte
+        arr(20) = 0x00.toByte
+        arr(21) = 0x01.toByte
+        arr(22) = 0x41.toByte
+        arr(23) = 0x9A.toByte
+        arr(24) = 0x22.toByte
+        ByteString(arr)
+      }
+
+      val emittedChunks = Source(List(pat ++ pmt, chunk1, chunk2, chunk3))
+        .via(
+          MpegTsSync.cacheFlow(
+            cachedHeadersRef
+          , freezeThreshold = Duration.Zero
+          , audioLossTimeout = Duration.Zero
+          , recentGopBuffer = Some(gopBuffer)
+          )
+        )
+        .runWith(Sink.seq)
+        .futureValue
+
+      val _ = emittedChunks.size shouldBe 4
+      val replay = gopBuffer.replayPrefixBefore(emittedChunks(3))
+      val _ = replay.isDefined shouldBe true
+      val slice = replay.get
+      val _ = slice.gopCount shouldBe 1
+      val _ = slice.bytes shouldBe (emittedChunks(1) ++ emittedChunks(2))
+      (slice.bytes(1) & 0x40) should not be 0
+    }
+
+    "primeClientSource and alignToIFrame should flush pre-audio hold on second PUSI=1 ADTS packet when first PUSI=1 packet has 0 ES bytes" in {
+      val videoPid = 256
+      val audioPid = 257
+      val pat = buildPatPacket(0x0100)
+      val pmt = buildFullPmtPacketWithAudio(
+        pmtPid = 0x0100
+      , pcrPid = videoPid
+      , videoPid = videoPid
+      , videoStreamType = 0x02
+      , audioPid = audioPid
+      , audioStreamType = 0x0F
+      )
+      val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](
+        MpegTsSync.CachedHeaders(
+          pat = Some(pat)
+        , pmt = Some(pmt)
+        , pcrPid = Some(videoPid)
+        , videoPid = Some(videoPid)
+        , videoStreamType = Some(0x02)
+        , audioPids = Seq(audioPid)
+        , audioStreamTypes = Map(audioPid -> 0x0F)
+        )
+      )
+
+      val keyDts = 900000L
+      val key = buildVideoPesPacket(videoPid, pts = 902970L, dtsOpt = Some(keyDts), cc = 0, isKeyframe = true)
+      val v1 = buildVideoPesPacket(videoPid, pts = 905973L, cc = 1, sliceRow = Some(1))
+      val v2 = buildVideoPesPacket(videoPid, pts = 908976L, cc = 2, sliceRow = Some(1))
+      val audioStuffingOnly = {
+        val arr = Array.fill[Byte](188)(0xFF.toByte)
+        arr(0) = 0x47.toByte
+        arr(1) = (0x40 | ((audioPid >> 8) & 0x1F)).toByte
+        arr(2) = (audioPid & 0xFF).toByte
+        arr(3) = 0x10.toByte
+        arr(4) = 0x00.toByte
+        arr(5) = 0x00.toByte
+        arr(6) = 0x01.toByte
+        arr(7) = 0xC0.toByte
+        arr(8) = 0x00.toByte
+        arr(9) = 0xB2.toByte
+        arr(10) = 0x80.toByte
+        arr(11) = 0x80.toByte
+        arr(12) = 175.toByte // PES header + stuffing consumes all remaining 175 bytes (0 ES bytes)
+        FreezeFramePacer.encodePtsBytes(arr, 13, 2, 903000L)
+        ByteString(arr)
+      }
+      val audioAdts = buildAdtsAudioPesPacket(audioPid, pts = 904920L, cc = 1)
+
+      val primedCold = new java.util.concurrent.atomic.AtomicInteger(0)
+      val coldProbe = MpegTsSync.primeClientSource(
+        Source(List(key, v1, v2, audioStuffingOnly, audioAdts)).concat(Source.never)
+      , cachedHeadersRef
+      , primeAudioBeforeKeyframe = true
+      , preAudioMaxPackets = 4096
+      , onAudioPrimed = () => { val _ = primedCold.incrementAndGet() }
+      ).runWith(org.apache.pekko.stream.testkit.scaladsl.TestSink[ByteString]())
+
+      val _ = coldProbe.request(10)
+      val firstChunk = coldProbe.expectNext(1.second)
+      val flushedChunk = coldProbe.expectNext(1.second)
+      val _ = coldProbe.cancel()
+
+      val _ = primedCold.get() shouldBe 1
+      val _ = firstChunk shouldBe cachedHeadersRef.get().syncPrefix
+      val firstFlushedPid = ((flushedChunk(1) & 0x1F) << 8) | (flushedChunk(2) & 0xFF)
+      val _ = firstFlushedPid shouldBe audioPid
+
+      val primedAlign = new java.util.concurrent.atomic.AtomicInteger(0)
+      val alignProbe = Source(List(key, v1, v2, audioStuffingOnly, audioAdts))
+        .concat(Source.never)
+        .via(
+          MpegTsSync.alignToIFrame(
+            videoPid = Some(videoPid)
+          , videoStreamType = Some(0x02)
+          , audioPids = Seq(audioPid)
+          , audioStreamTypes = Map.empty
+          , primeAudioBeforeKeyframe = true
+          , preAudioMaxPackets = 4096
+          , onAudioPrimed = () => { val _ = primedAlign.incrementAndGet() }
+          )
+        )
+        .runWith(org.apache.pekko.stream.testkit.scaladsl.TestSink[ByteString]())
+
+      val _ = alignProbe.request(10)
+      val alignEmitted = alignProbe.expectNext(1.second)
+      val _ = alignProbe.cancel()
+
+      val _ = primedAlign.get() shouldBe 1
+      val alignFirstPid = ((alignEmitted(1) & 0x1F) << 8) | (alignEmitted(2) & 0xFF)
+      val _ = alignFirstPid shouldBe audioPid
+      alignEmitted.length shouldBe (6 * 188)
+    }
+
+    "alignToIFrame should not hold video packets when primary audio stream type is unsupported (MPEG-1 Layer II 0x03)" in {
+      val videoPid = 256
+      val audioPid = 257
+      val key = buildVideoPesPacket(videoPid, pts = 902970L, dtsOpt = Some(900000L), cc = 0, isKeyframe = true)
+      val p1 = buildVideoPesPacket(videoPid, pts = 905973L, cc = 1, sliceRow = Some(1))
+      val p2 = buildVideoPesPacket(videoPid, pts = 908976L, cc = 2, sliceRow = Some(1))
+      val primedCount = new java.util.concurrent.atomic.AtomicInteger(0)
+
+      val probe = Source(List(key, p1, p2))
+        .concat(Source.never)
+        .via(
+          MpegTsSync.alignToIFrame(
+            videoPid = Some(videoPid)
+          , videoStreamType = Some(0x02)
+          , audioPids = Seq(audioPid)
+          , audioStreamTypes = Map(audioPid -> 0x03)
+          , primeAudioBeforeKeyframe = true
+          , preAudioMaxPackets = 4096
+          , onAudioPrimed = () => { val _ = primedCount.incrementAndGet() }
+          )
+        )
+        .runWith(org.apache.pekko.stream.testkit.scaladsl.TestSink[ByteString]())
+
+      val _ = probe.request(3)
+      val emitted = probe.expectNext(1.second) ++ probe.expectNext(1.second) ++ probe.expectNext(1.second)
+      val _ = probe.cancel()
+
+      val _ = primedCount.get() shouldBe 0
+      emitted shouldBe (key ++ p1 ++ p2)
+    }
+
+    "normalizeClientCcFlow should continue normalizing TS CCs after leading non-TS bytes and rewrite afc=3 discontinuity CC to 0 then 1" in {
+      val pid = 0x0101
+      val garbage = ByteString(Array.fill[Byte](200)(0xAA.toByte))
+      val p0 = buildMediaPacket(pid, cc = 5)
+      val p1 = buildMediaPacket(pid, cc = 5)
+      val p2 = buildMediaPacket(pid, cc = 5)
+      val discAfc3 = {
+        val arr = Array.fill[Byte](188)(0xFF.toByte)
+        arr(0) = 0x47.toByte
+        arr(1) = ((pid >> 8) & 0x1F).toByte
+        arr(2) = (pid & 0xFF).toByte
+        arr(3) = (0x30 | 9).toByte
+        arr(4) = 1.toByte
+        arr(5) = 0x80.toByte
+        ByteString(arr)
+      }
+      val afterDisc = buildMediaPacket(pid, cc = 12)
+
+      val out = Source(List(garbage, p0 ++ p1 ++ p2, discAfc3 ++ afterDisc))
+        .via(MpegTsSync.normalizeClientCcFlow)
+        .runWith(Sink.fold(ByteString.empty)(_ ++ _))
+        .futureValue
+
+      val _ = out.length shouldBe (200 + 5 * 188)
+      val _ = out.take(200) shouldBe garbage
+      val tsBytes = out.drop(200)
+      val ccs = (0 until 5).map(i => tsBytes(i * 188 + 3) & 0x0F)
+      ccs shouldBe Seq(0, 1, 2, 0, 1)
+    }
   }
 }

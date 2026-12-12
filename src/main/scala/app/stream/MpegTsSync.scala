@@ -377,7 +377,6 @@ object MpegTsSync {
       private val ccByPid: Array[Byte] = Array.fill[Byte](8192)((-1).toByte)
       private var scratchBuf: Array[Byte] = new Array[Byte](65536)
       private var seenNonNullTsPacket: Boolean = false
-      private var passthroughMode: Boolean = false
 
       private def acquireScratch(needed: Int): Array[Byte] =
         if (scratchBuf.length >= needed) scratchBuf
@@ -392,72 +391,73 @@ object MpegTsSync {
       setHandler(in, new InHandler {
         override def onPush(): Unit = {
           val incoming = grab(in)
-          if (passthroughMode) {
-            push(out, incoming)
-          } else {
-            val carryLen = carry.length
-            val inLen = incoming.length
-            val len = carryLen + inLen
-            val arr = acquireScratch(len)
-            if (carryLen > 0) {
-              val _ = carry.copyToArray(0, arr, 0, carryLen)
-            }
-            if (inLen > 0) {
-              val _ = incoming.copyToArray(0, arr, carryLen, inLen)
-            }
+          val carryLen = carry.length
+          val inLen = incoming.length
+          val len = carryLen + inLen
+          val arr = acquireScratch(len)
+          if (carryLen > 0) {
+            val _ = carry.copyToArray(0, arr, 0, carryLen)
+          }
+          if (inLen > 0) {
+            val _ = incoming.copyToArray(0, arr, carryLen, inLen)
+          }
 
-            var pos = 0
-            var writePos = 0
-            while (pos + PacketSize <= len) {
-              if (arr(pos) == 0x47.toByte) {
-                val pid = Pid.fromPacket(arr, pos)
-                if (!pid.isNull) {
-                  seenNonNullTsPacket = true
-                  val afc = (arr(pos + 3) & 0x30) >> 4
-                  val isDisc = (afc == 2 || afc == 3) && (arr(pos + 4) & 0xFF) >= 1 && (arr(pos + 5) & 0x80) != 0
-                  if (isDisc) {
+          var pos = 0
+          var writePos = 0
+          while (pos + PacketSize <= len) {
+            if (arr(pos) == 0x47.toByte) {
+              val pid = Pid.fromPacket(arr, pos)
+              if (!pid.isNull) {
+                seenNonNullTsPacket = true
+                val afc = (arr(pos + 3) & 0x30) >> 4
+                val isDisc = (afc == 2 || afc == 3) && (arr(pos + 4) & 0xFF) >= 1 && (arr(pos + 5) & 0x80) != 0
+                if (isDisc) {
+                  if (afc == 3) {
+                    ccByPid(pid) = 0.toByte
+                    arr(pos + 3) = (arr(pos + 3) & 0xF0).toByte
+                  } else {
                     ccByPid(pid) = (-1).toByte
-                  } else if (afc == 1 || afc == 3) {
-                    val nextCc = (ccByPid(pid).toInt + 1) & 0x0F
-                    ccByPid(pid) = nextCc.toByte
-                    arr(pos + 3) = ((arr(pos + 3) & 0xF0) | nextCc).toByte
-                  } else if (afc == 2) {
-                    val cur = if (ccByPid(pid) < 0) 0 else ccByPid(pid).toInt & 0x0F
-                    arr(pos + 3) = ((arr(pos + 3) & 0xF0) | cur).toByte
+                    arr(pos + 3) = (arr(pos + 3) & 0xF0).toByte
                   }
-                }
-                if (writePos != pos) {
-                  System.arraycopy(arr, pos, arr, writePos, PacketSize)
-                }
-                writePos += PacketSize
-                pos += PacketSize
-              } else {
-                val nextSync = findNextSync(arr, pos + 1, len)
-                if (nextSync >= 0) {
-                  pos = nextSync
-                } else if (!seenNonNullTsPacket) {
-                  val rem = len - pos
-                  if (writePos != pos) {
-                    System.arraycopy(arr, pos, arr, writePos, rem)
-                  }
-                  writePos += rem
-                  pos = len
-                  passthroughMode = true
-                } else {
-                  pos = len - PacketSize + 1
+                } else if (afc == 1 || afc == 3) {
+                  val nextCc = (ccByPid(pid).toInt + 1) & 0x0F
+                  ccByPid(pid) = nextCc.toByte
+                  arr(pos + 3) = ((arr(pos + 3) & 0xF0) | nextCc).toByte
+                } else if (afc == 2) {
+                  val cur = if (ccByPid(pid) < 0) 0 else ccByPid(pid).toInt & 0x0F
+                  arr(pos + 3) = ((arr(pos + 3) & 0xF0) | cur).toByte
                 }
               }
-            }
-
-            carry =
-              if (pos >= len) ByteString.empty
-              else ByteString.fromArray(arr, pos, len - pos)
-
-            if (writePos > 0) {
-              push(out, ByteString.fromArray(arr, 0, writePos))
+              if (writePos != pos) {
+                System.arraycopy(arr, pos, arr, writePos, PacketSize)
+              }
+              writePos += PacketSize
+              pos += PacketSize
             } else {
-              pull(in)
+              val nextSync = findNextSync(arr, pos + 1, len)
+              if (nextSync >= 0) {
+                pos = nextSync
+              } else if (!seenNonNullTsPacket) {
+                val rem = len - pos
+                if (writePos != pos) {
+                  System.arraycopy(arr, pos, arr, writePos, rem)
+                }
+                writePos += rem
+                pos = len
+              } else {
+                pos = len - PacketSize + 1
+              }
             }
+          }
+
+          carry =
+            if (pos >= len) ByteString.empty
+            else ByteString.fromArray(arr, pos, len - pos)
+
+          if (writePos > 0) {
+            push(out, ByteString.fromArray(arr, 0, writePos))
+          } else {
+            pull(in)
           }
         }
 
@@ -1726,7 +1726,8 @@ object MpegTsSync {
             val esPayloadLen = math.max(0, (pos + PacketSize) - esPayloadOffset)
             val hasOutOfBoundsSlice = !isTei && isMpeg2 && hasPayload && esPayloadLen > 0 &&
               FreezeFramePacer.hasOutOfBoundsMpeg2Slice(arr, esPayloadOffset, esPayloadLen, maxSliceRow)
-            val isKeyStart = hasPayload && payloadLen > 0 && hasKeyframeHeader(arr, payloadOffset, payloadLen, updated.videoStreamType)
+            val isKeyStart = hasPayload && esPayloadLen > 0 && hasKeyframeHeader(arr, esPayloadOffset, esPayloadLen, updated.videoStreamType)
+            val isPesKeyStart = pusi && isKeyStart
             val hasCorruptPesTimestamp =
               !isTei && !isCcError && !hasOutOfBoundsSlice && hasVideoPesStart &&
                 checkCorruptPesTimestamp(arr, pos, pesOff, isVideo = true, isKeyStart = isKeyStart)
@@ -1922,10 +1923,10 @@ object MpegTsSync {
                     }
                   }
                 }
-                if (isKeyStart && firstKeyframeOffsetInOutput < 0) {
+                if (isPesKeyStart && firstKeyframeOffsetInOutput < 0) {
                   firstKeyframeOffsetInOutput = outputBuilder.length
                 }
-                if (isMpeg2 && isKeyStart && pktPayloadLen > 0 && !FreezeFramePacer.hasMpeg2SequenceHeader(arr, pktPayloadOffset, pktPayloadLen)) {
+                if (isMpeg2 && isPesKeyStart && esPayloadLen > 0 && !FreezeFramePacer.hasMpeg2SequenceHeader(arr, esPayloadOffset, esPayloadLen)) {
                   seqHeaderState.lockedHeader.foreach { lockedHdr =>
                     val seqPkt = FreezeFramePacer.synthesizeSequenceHeaderPacket(
                       pid
@@ -2362,6 +2363,12 @@ object MpegTsSync {
     found
   }
 
+  private def supportsAudioFormatExtraction(streamTypeOpt: Option[Int]): Boolean =
+    streamTypeOpt match {
+      case None | Some(0x0F) | Some(0x81) | Some(0x87) | Some(0x06) => true
+      case _ => false
+    }
+
   val DefaultMaxAlignmentWait: FiniteDuration = 3.seconds
   val DefaultMaxDroppedPackets: Int = Int.MaxValue
   val MaxPostThresholdPusiWaitPackets: Int = 512
@@ -2437,6 +2444,7 @@ object MpegTsSync {
       private var preAudioPacketsHeld: Int = 0
       private val preAudioBuf = ByteString.newBuilder
       private var firstKeyframeAnchorTs: OptPts = OptPts.Empty
+      private var bufferedPreAudioPtsByPid: Map[Int, Long] = Map.empty
       private var primedAudioNotified: Boolean = false
       private val effectivePreAudioMaxPackets: Int = math.max(0, math.min(8192, preAudioMaxPackets))
 
@@ -2462,16 +2470,68 @@ object MpegTsSync {
           onAudioPrimed()
         }
 
+      private def earlierPts(a: OptPts, b: OptPts): OptPts =
+        if (a.isDefined && b.isDefined) {
+          if (b.get.signedDiff(a.rawValue) < 0L) b else a
+        } else if (a.isDefined) a
+        else b
+
       private def flushHeldPreAudio(outputBuilder: org.apache.pekko.util.ByteStringBuilder): Unit =
         if (holdingPreAudio) {
           val held = preAudioBuf.result()
           preAudioBuf.clear()
           holdingPreAudio = false
           preAudioPacketsHeld = 0
+          bufferedPreAudioPtsByPid = Map.empty
           if (held.nonEmpty) {
             val _ = outputBuilder ++= held
           }
         }
+
+      private def tryPrimeAndFlushHeldPreAudio(
+        triggerPid: Int
+      , triggerAudioPtsOpt: OptPts
+      , outputBuilder: org.apache.pekko.util.ByteStringBuilder
+      ): Boolean = {
+        val primaryReady = orderedAudioPids.headOption.forall { primaryPid =>
+          emittedAudioPidsBeforeKeyframe.contains(primaryPid) || learnedFormats.contains(primaryPid)
+        }
+        if (!primaryReady) {
+          if (triggerAudioPtsOpt.isDefined && !bufferedPreAudioPtsByPid.contains(triggerPid)) {
+            bufferedPreAudioPtsByPid = bufferedPreAudioPtsByPid + (triggerPid -> triggerAudioPtsOpt.rawValue)
+          }
+          false
+        } else {
+          val triggerBufferedOpt = bufferedPreAudioPtsByPid.get(triggerPid).map(OptPts(_)).getOrElse(OptPts.Empty)
+          val triggerEarliestOpt = earlierPts(triggerBufferedOpt, triggerAudioPtsOpt)
+          val baseAnchorOpt = earlierPts(firstKeyframeAnchorTs, triggerEarliestOpt)
+          if (baseAnchorOpt.isDefined) {
+            val unprimed = orderedAudioPids.filterNot(emittedAudioPidsBeforeKeyframe.contains)
+            var primedAny = false
+            unprimed.foreach { apid =>
+              learnedFormats.get(apid).foreach { fmt =>
+                val pidBufferedOpt = bufferedPreAudioPtsByPid.get(apid).map(OptPts(_)).getOrElse(OptPts.Empty)
+                val pidEarliestAudioOpt =
+                  if (apid == triggerPid) earlierPts(pidBufferedOpt, triggerAudioPtsOpt)
+                  else pidBufferedOpt
+                val anchorForPid = earlierPts(firstKeyframeAnchorTs, pidEarliestAudioOpt).getOrElse(baseAnchorOpt.rawValue)
+                val _ = outputBuilder ++= synthesizePreKeyframeAudioPrimerPacket(
+                  apid
+                , currentAudioStreamTypes.get(apid)
+                , fmt
+                , anchorForPid
+                )
+                primedAny = true
+              }
+            }
+            if (primedAny) {
+              notifyAudioPrimed()
+            }
+          }
+          flushHeldPreAudio(outputBuilder)
+          true
+        }
+      }
 
       private def emitToTarget(arr: Array[Byte], pos: Int, outputBuilder: org.apache.pekko.util.ByteStringBuilder): Unit =
         if (holdingPreAudio) {
@@ -2543,6 +2603,9 @@ object MpegTsSync {
                       currentAudioStreamTypes = currentAudioStreamTypes ++ pids.audioStreamTypes
                     }
                   }
+                  if (holdingPreAudio && !orderedAudioPids.headOption.forall(p => supportsAudioFormatExtraction(currentAudioStreamTypes.get(p)))) {
+                    flushHeldPreAudio(outputBuilder)
+                  }
                   emitToTarget(arr, pos, outputBuilder)
                 } else if (knownAudioPids.contains(pid)) {
                   if (alignedAudioPids.contains(pid)) {
@@ -2550,6 +2613,7 @@ object MpegTsSync {
                       emittedAudioPidsBeforeKeyframe = emittedAudioPidsBeforeKeyframe + pid
                     }
                     val pusi = (arr(pos + 1) & 0x40) != 0
+                    val pesOff = if (holdingPreAudio && pusi) FreezeFramePacer.findPesHeaderOffset(arr, pos) else -1
                     if (pusi && !learnedFormats.contains(pid)) {
                       val afc = (arr(pos + 3) & 0x30) >> 4
                       val payloadOffset =
@@ -2563,7 +2627,18 @@ object MpegTsSync {
                         }
                       }
                     }
-                    emitToTarget(arr, pos, outputBuilder)
+                    if (holdingPreAudio) {
+                      val liveAudioPtsOpt =
+                        if (pesOff >= 0) OptPts.fromRaw(FreezeFramePacer.readPesPts(arr, pesOff, pos + PacketSize))
+                        else OptPts.Empty
+                      if (tryPrimeAndFlushHeldPreAudio(pid, liveAudioPtsOpt, outputBuilder)) {
+                        val _ = outputBuilder.putBytes(arr, pos, PacketSize)
+                      } else {
+                        emitToTarget(arr, pos, outputBuilder)
+                      }
+                    } else {
+                      emitToTarget(arr, pos, outputBuilder)
+                    }
                   } else {
                     val pusi = (arr(pos + 1) & 0x40) != 0
                     if (pusi) {
@@ -2591,39 +2666,7 @@ object MpegTsSync {
                           val liveAudioPtsOpt =
                             if (pesOff >= 0) OptPts.fromRaw(FreezeFramePacer.readPesPts(arr, pesOff, pos + PacketSize))
                             else OptPts.Empty
-                          val primaryReady = orderedAudioPids.headOption.forall { primaryPid =>
-                            emittedAudioPidsBeforeKeyframe.contains(primaryPid) || learnedFormats.contains(primaryPid)
-                          }
-                          if (primaryReady) {
-                            val baseAnchorOpt =
-                              if (firstKeyframeAnchorTs.isDefined && liveAudioPtsOpt.isDefined) {
-                                if (liveAudioPtsOpt.get.signedDiff(firstKeyframeAnchorTs.rawValue) < 0L) liveAudioPtsOpt
-                                else firstKeyframeAnchorTs
-                              } else {
-                                if (firstKeyframeAnchorTs.isDefined) firstKeyframeAnchorTs else liveAudioPtsOpt
-                              }
-                            if (baseAnchorOpt.isDefined) {
-                              val unprimed = orderedAudioPids.filterNot(emittedAudioPidsBeforeKeyframe.contains)
-                              var primedAny = false
-                              unprimed.foreach { apid =>
-                                learnedFormats.get(apid).foreach { fmt =>
-                                  val anchorForPid =
-                                    if (apid == pid) baseAnchorOpt.rawValue
-                                    else firstKeyframeAnchorTs.getOrElse(baseAnchorOpt.rawValue)
-                                  val _ = outputBuilder ++= synthesizePreKeyframeAudioPrimerPacket(
-                                    apid
-                                  , currentAudioStreamTypes.get(apid)
-                                  , fmt
-                                  , anchorForPid
-                                  )
-                                  primedAny = true
-                                }
-                              }
-                              if (primedAny) {
-                                notifyAudioPrimed()
-                              }
-                            }
-                            flushHeldPreAudio(outputBuilder)
+                          if (tryPrimeAndFlushHeldPreAudio(pid, liveAudioPtsOpt, outputBuilder)) {
                             val _ = outputBuilder.putBytes(arr, pos, PacketSize)
                           } else {
                             emitToTarget(arr, pos, outputBuilder)
@@ -2677,7 +2720,7 @@ object MpegTsSync {
                           val _ = outputBuilder ++= synthesizePreKeyframeAudioPrimerPacket(apid, stOpt, fmt, warmAnchor)
                         }
                         notifyAudioPrimed()
-                      } else if (effectivePreAudioMaxPackets > 0) {
+                      } else if (effectivePreAudioMaxPackets > 0 && orderedAudioPids.headOption.forall(p => supportsAudioFormatExtraction(currentAudioStreamTypes.get(p)))) {
                         holdingPreAudio = true
                         preAudioPacketsHeld = 0
                       }
@@ -2768,6 +2811,7 @@ object MpegTsSync {
             preAudioBuf.clear()
             holdingPreAudio = false
             preAudioPacketsHeld = 0
+            bufferedPreAudioPtsByPid = Map.empty
             if (held.nonEmpty) {
               emit(out, held)
             }
