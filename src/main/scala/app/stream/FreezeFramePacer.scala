@@ -532,7 +532,7 @@ object FreezeFramePacer {
           arr(i + 2) == 0x01.toByte) {
         val code = arr(i + 3) & 0xFF
         if (isMpeg1Or2) {
-          if ((code >= 0x01 && code <= maxSliceRow) || code == 0xB3 || code == 0xB5 || code == 0xB8 || code == 0x00) {
+          if ((code >= 0x01 && code <= maxSliceRow) || code == 0xB2 || code == 0xB3 || code == 0xB5 || code == 0xB8 || code == 0x00) {
             found = i
           } else {
             i += 1
@@ -540,7 +540,9 @@ object FreezeFramePacer {
         } else {
           val nalType = code & 0x1F
           val forbiddenBit = (code & 0x80) == 0
-          if (forbiddenBit && (nalType == 1 || nalType == 5 || nalType == 7 || nalType == 8 || nalType == 9)) {
+          val nalRefIdc = (code & 0x60) >> 5
+          val validSei = nalType == 6 && nalRefIdc == 0
+          if (forbiddenBit && (nalType == 1 || nalType == 5 || validSei || nalType == 7 || nalType == 8 || nalType == 9)) {
             found = i
           } else {
             i += 1

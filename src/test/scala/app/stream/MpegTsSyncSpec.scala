@@ -1250,6 +1250,131 @@ class MpegTsSyncSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with
       (out(564 + 3) & 0x0F) shouldBe 2 // nextVideo continuous outbound CC = 2
     }
 
+    "cacheFlow should recover video on MPEG-2 user_data (0xB2) after TEI without stuffing over closed captions" in {
+      val videoPid = 0x0101
+      val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](
+        MpegTsSync.CachedHeaders(
+          videoPid = Some(videoPid)
+        , videoStreamType = Some(0x02)
+        )
+      )
+
+      val cleanVideo1 = buildKeyframePacket(videoPid, isH264 = false, isGop = false)
+      val teiVideo = {
+        val arr = buildMediaPacket(videoPid).toArray
+        arr(1) = (arr(1) | 0x80).toByte // TEI = 1
+        ByteString(arr)
+      }
+      val midPayloadUserDataVideo = {
+        val arr = Array.fill[Byte](188)(0xAA.toByte)
+        arr(0) = 0x47.toByte
+        arr(1) = ((videoPid >> 8) & 0x1F).toByte // PUSI = 0
+        arr(2) = (videoPid & 0xFF).toByte
+        arr(3) = 0x10.toByte // payload only
+        // Orphaned bytes at 4..9; ATSC A/53 user_data at 10..18; valid slice at 24..29
+        arr(10) = 0x00.toByte
+        arr(11) = 0x00.toByte
+        arr(12) = 0x01.toByte
+        arr(13) = 0xB2.toByte
+        arr(14) = 0x47.toByte
+        arr(15) = 0x41.toByte
+        arr(16) = 0x39.toByte
+        arr(17) = 0x34.toByte
+        arr(18) = 0x03.toByte
+        arr(24) = 0x00.toByte
+        arr(25) = 0x00.toByte
+        arr(26) = 0x01.toByte
+        arr(27) = 0x01.toByte
+        arr(28) = 0x38.toByte
+        arr(29) = 0x00.toByte
+        ByteString(arr)
+      }
+      val nextVideo = buildMediaPacket(videoPid)
+
+      val out = Source.single(cleanVideo1 ++ teiVideo ++ midPayloadUserDataVideo ++ nextVideo)
+        .via(MpegTsSync.cacheFlow(cachedHeadersRef))
+        .runWith(Sink.fold(ByteString.empty)(_ ++ _))
+        .futureValue
+
+      val _ = out.length shouldBe (188 * 4)
+      val _ = (out(3) & 0x0F) shouldBe 0
+      val _ = out.slice(188, 376) shouldBe MpegTsSync.MPEGTS_NULL_PACKET
+      val recoveredPkt = out.slice(376, 564)
+      val _ = (((recoveredPkt(1) & 0x1F) << 8) | (recoveredPkt(2) & 0xFF)) shouldBe videoPid
+      val _ = (recoveredPkt(3) & 0x0F) shouldBe 1
+      val _ = ((recoveredPkt(3) & 0x30) >> 4) shouldBe 3
+      val _ = (recoveredPkt(4) & 0xFF) shouldBe 5
+      val _ = recoveredPkt(5) shouldBe 0x00.toByte
+      val _ = recoveredPkt.slice(6, 10).forall(_ == 0xFF.toByte) shouldBe true
+      val _ = recoveredPkt.slice(10, 19) shouldBe ByteString(0x00, 0x00, 0x01, 0xB2, 0x47, 0x41, 0x39, 0x34, 0x03)
+      val _ = recoveredPkt.slice(24, 28) shouldBe ByteString(0x00, 0x00, 0x01, 0x01)
+      val _ = (((out(564 + 1) & 0x1F) << 8) | (out(564 + 2) & 0xFF)) shouldBe videoPid
+      (out(564 + 3) & 0x0F) shouldBe 2
+    }
+
+    "cacheFlow should recover video on H.264 SEI (nalType 6) after TEI without stuffing over closed captions" in {
+      val videoPid = 0x0101
+      val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](
+        MpegTsSync.CachedHeaders(
+          videoPid = Some(videoPid)
+        , videoStreamType = Some(0x1B)
+        )
+      )
+
+      val cleanVideo1 = buildKeyframePacket(videoPid, isH264 = true, isGop = false)
+      val teiVideo = {
+        val arr = buildMediaPacket(videoPid).toArray
+        arr(1) = (arr(1) | 0x80).toByte // TEI = 1
+        ByteString(arr)
+      }
+      val midPayloadSeiVideo = {
+        val arr = Array.fill[Byte](188)(0xAA.toByte)
+        arr(0) = 0x47.toByte
+        arr(1) = ((videoPid >> 8) & 0x1F).toByte // PUSI = 0
+        arr(2) = (videoPid & 0xFF).toByte
+        arr(3) = 0x10.toByte // payload only
+        // Orphaned bytes at 4..9; H.264 SEI (0x06) at 10..21; non-IDR slice (0x41) at 24..27
+        arr(10) = 0x00.toByte
+        arr(11) = 0x00.toByte
+        arr(12) = 0x01.toByte
+        arr(13) = 0x06.toByte
+        arr(14) = 0x04.toByte
+        arr(15) = 0xB5.toByte
+        arr(16) = 0x00.toByte
+        arr(17) = 0x31.toByte
+        arr(18) = 0x47.toByte
+        arr(19) = 0x41.toByte
+        arr(20) = 0x39.toByte
+        arr(21) = 0x34.toByte
+        arr(24) = 0x00.toByte
+        arr(25) = 0x00.toByte
+        arr(26) = 0x01.toByte
+        arr(27) = 0x41.toByte
+        ByteString(arr)
+      }
+      val nextVideo = buildMediaPacket(videoPid)
+
+      val out = Source.single(cleanVideo1 ++ teiVideo ++ midPayloadSeiVideo ++ nextVideo)
+        .via(MpegTsSync.cacheFlow(cachedHeadersRef))
+        .runWith(Sink.fold(ByteString.empty)(_ ++ _))
+        .futureValue
+
+      val _ = out.length shouldBe (188 * 4)
+      val _ = (out(3) & 0x0F) shouldBe 0
+      val _ = out.slice(188, 376) shouldBe MpegTsSync.MPEGTS_NULL_PACKET
+      val recoveredPkt = out.slice(376, 564)
+      val _ = (((recoveredPkt(1) & 0x1F) << 8) | (recoveredPkt(2) & 0xFF)) shouldBe videoPid
+      val _ = (recoveredPkt(3) & 0x0F) shouldBe 1
+      val _ = ((recoveredPkt(3) & 0x30) >> 4) shouldBe 3
+      val _ = (recoveredPkt(4) & 0xFF) shouldBe 5
+      val _ = recoveredPkt(5) shouldBe 0x00.toByte
+      val _ = recoveredPkt.slice(6, 10).forall(_ == 0xFF.toByte) shouldBe true
+      val _ = recoveredPkt.slice(10, 22) shouldBe ByteString(0x00, 0x00, 0x01, 0x06, 0x04, 0xB5, 0x00, 0x31, 0x47, 0x41, 0x39, 0x34)
+      val _ = recoveredPkt.slice(24, 28) shouldBe ByteString(0x00, 0x00, 0x01, 0x41)
+      val _ = (((out(564 + 1) & 0x1F) << 8) | (out(564 + 2) & 0xFF)) shouldBe videoPid
+      (out(564 + 3) & 0x0F) shouldBe 2
+    }
+
     "cacheFlow should preserve PCR in PCR-only adaptation-field packet on video CC error" in {
       val videoPid = 0x0101
       val cachedHeadersRef = new AtomicReference[MpegTsSync.CachedHeaders](

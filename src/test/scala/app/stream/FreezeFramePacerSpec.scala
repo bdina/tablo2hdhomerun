@@ -566,6 +566,50 @@ class FreezeFramePacerSpec extends AnyWordSpec with Matchers {
       FreezeFramePacer.findFirstValidVideoSliceOffset(arr, 0, arr.length, Some(0x1B), 68) shouldBe 1
     }
 
+    "find first valid video slice offset on MPEG-2 0xB2 user_data before slice" in {
+      val withSlice = Array[Byte](
+        0xAA.toByte, 0xBB.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0xB2.toByte,
+        0x47.toByte, 0x41.toByte, 0x39.toByte, 0x34.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0x01.toByte, 0x38.toByte, 0x00.toByte
+      )
+      val _ = FreezeFramePacer.findFirstValidVideoSliceOffset(withSlice, 0, withSlice.length, Some(0x02), 68) shouldBe 2
+
+      val userDataOnly = Array[Byte](
+        0xAA.toByte, 0xBB.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0xB2.toByte,
+        0x47.toByte, 0x41.toByte, 0x39.toByte, 0x34.toByte
+      )
+      FreezeFramePacer.findFirstValidVideoSliceOffset(userDataOnly, 0, userDataOnly.length, Some(0x02), 68) shouldBe 2
+    }
+
+    "find first valid video slice offset on spec-valid H.264 SEI and reject invalid SEI headers" in {
+      val validSeiWithIdr = Array[Byte](
+        0xAA.toByte, 0xBB.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0x06.toByte,
+        0x04.toByte, 0xB5.toByte, 0x00.toByte, 0x31.toByte,
+        0x47.toByte, 0x41.toByte, 0x39.toByte, 0x34.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0x65.toByte
+      )
+      val _ = FreezeFramePacer.findFirstValidVideoSliceOffset(validSeiWithIdr, 0, validSeiWithIdr.length, Some(0x1B), 68) shouldBe 2
+
+      val forbiddenSeiOnly = Array[Byte](0xAA.toByte, 0x00.toByte, 0x00.toByte, 0x01.toByte, 0x86.toByte, 0x04.toByte)
+      val _ = FreezeFramePacer.findFirstValidVideoSliceOffset(forbiddenSeiOnly, 0, forbiddenSeiOnly.length, Some(0x1B), 68) shouldBe -1
+
+      val nonZeroRefIdcSeiOnly = Array[Byte](
+        0xAA.toByte, 0x00.toByte, 0x00.toByte, 0x01.toByte, 0x26.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0x66.toByte, 0x04.toByte
+      )
+      val _ = FreezeFramePacer.findFirstValidVideoSliceOffset(nonZeroRefIdcSeiOnly, 0, nonZeroRefIdcSeiOnly.length, Some(0x1B), 68) shouldBe -1
+
+      val invalidSeiThenIdr = Array[Byte](
+        0xAA.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0x26.toByte, 0x04.toByte,
+        0x00.toByte, 0x00.toByte, 0x01.toByte, 0x65.toByte
+      )
+      FreezeFramePacer.findFirstValidVideoSliceOffset(invalidSeiThenIdr, 0, invalidSeiThenIdr.length, Some(0x1B), 68) shouldBe 6
+    }
+
     "stuff packet prefix in 1-byte stuffing case" in {
       val pkt = Array.fill[Byte](188)(0xAA.toByte)
       pkt(0) = 0x47.toByte
